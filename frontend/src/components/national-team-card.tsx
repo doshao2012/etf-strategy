@@ -2,6 +2,7 @@
 
 import { Card, CardContent } from '@/components/ui/card';
 import type { NationalTeamResponse, NationalTeamEtf, NationalTeamGroup } from '@/lib/api';
+import NationalTeamFlowChart from '@/components/national-team-flow-chart';
 
 type Data = NationalTeamResponse['data'];
 
@@ -291,7 +292,7 @@ function GroupBlock({ group, rankOffset, prevDay, qDay }: {
 /* ---------------- 主组件：汇总头 + 分组卡片列表 ---------------- */
 
 export default function NationalTeamCard({ data }: { data: Data }) {
-  const { summary, groups, marketStatus, timestamp, shareAsOf, shareAsOfMin, shareDays, shareBackfill } = data;
+  const { summary, groups, marketStatus, timestamp, shareAsOf, shareAsOfMin, shareDays, shareBackfill, flow } = data;
   const staleCount = data.quoteStaleCount ?? 0;
   const amountKnown = summary.netTotal != null;
   const sharesKnown = summary.netSharesTotal != null;
@@ -385,6 +386,9 @@ export default function NationalTeamCard({ data }: { data: Data }) {
           </div>
         </div>
       )}
+
+      {/* 一级市场资金总额历史曲线（2024-01 起）：先看总量趋势，再往下看单只 */}
+      {flow && flow.series?.length > 0 && <NationalTeamFlowChart flow={flow} />}
 
       {groups.map((g, gi) => {
         const rankOffset = groups.slice(0, gi).reduce((n, x) => n + x.etfs.length, 0);

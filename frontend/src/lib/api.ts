@@ -473,6 +473,44 @@ export interface NationalTeamGroup {
   etfs: NationalTeamEtf[];
 }
 
+/** 一级市场资金总额曲线上的一个交易日：Δ份额 × 收盘价，全样本加总 */
+export interface NationalTeamFlowPoint {
+  /** YYYYMMDD */
+  date: string;
+  /** 当日合计净申购（元，正=净申购） */
+  net: number;
+  /** 自 2024-01 起的累计净申购（元） */
+  cum: number;
+  /** 当日有份额变动的 ETF 只数（2024-10 前是 14 只，之后 18 只） */
+  cover: number;
+}
+
+export interface NationalTeamFlow {
+  series: NationalTeamFlowPoint[];
+  /** 「国家队在干活」的单日阈值（元） */
+  threshold: number;
+  stats: {
+    days: number;
+    /** 历史上超过阈值的交易日数 */
+    activeDays: number;
+    activeRate: number | null;
+    /** 连续超阈值天数（截至最新一日） */
+    streak: number;
+    lastActive: string | null;
+    /** 近 20 个交易日里超阈值几天 */
+    active20: number;
+    todayNet: number | null;
+    todayActive: boolean;
+    cum: number | null;
+    maxNet: number | null;
+    maxDay: string | null;
+  };
+  asOf: string | null;
+  coverage: { first: string | null; last: string | null; days: number; symbols: number };
+  backfill?: { running: boolean; lastMsg: string; lastCost: number | null } | null;
+  updatedAt: string | null;
+}
+
 export interface NationalTeamResponse {
   code: number;
   message: string;
@@ -528,6 +566,8 @@ export interface NationalTeamResponse {
     shareDays: number | null;
     // 后台自动回补的状态：历史不足时脚本自己补，前端据此提示「回补中」
     shareBackfill?: { running: boolean; lastMsg: string; lastCost: number | null } | null;
+    /** 一级市场资金总额历史曲线（2024-01 起逐日，含阈值统计） */
+    flow?: NationalTeamFlow | null;
     timestamp: string;
     dataSource: string;
     costMs: number;

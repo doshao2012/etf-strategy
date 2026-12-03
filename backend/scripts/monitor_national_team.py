@@ -992,6 +992,18 @@ def main():
     except Exception as e:
         _log(f'净申赎模块失败（降级为无数据）: {type(e).__name__}: {e}')
 
+    # ---- 一级市场资金总额历史曲线（2024-01 起逐日）----
+    # 与上面单只净申赎共用份额源，但走独立的长历史文件（national_team_flow.json）：
+    # share_history.json 是全市场 900 只、只留 60 天，装不下两年的曲线。
+    # 失败一律降级为 None，绝不影响量比主逻辑。
+    flow_out = None
+    try:
+        import national_team_flow as _nf
+        flow_out = _nf.get_flow([s for s, _ in symbols], allow_backfill=False)
+        _log(f"资金曲线 {len(flow_out.get('series') or [])} 点，asOf={flow_out.get('asOf')}")
+    except Exception as e:
+        _log(f'资金曲线失败（降级为无数据）: {type(e).__name__}: {e}')
+
     groups_out = []
     flat = []
     for grp in WATCH_GROUPS:
@@ -1115,6 +1127,8 @@ def main():
             'shareDays': share_days,
             # 后台自动回补的进度：历史不足时脚本会自己补，前端据此提示「回补中」
             'shareBackfill': share_backfill,
+            # 一级市场资金总额历史（2024-01 至最新披露日），画在页面顶部曲线卡
+            'flow': flow_out,
             'timestamp': now.strftime('%Y-%m-%d %H:%M:%S'),
             'dataSource': '腾讯/新浪批量行情(现价+成交额) + 新浪30分钟额基准',
             'costMs': int((time.time() - t0) * 1000),

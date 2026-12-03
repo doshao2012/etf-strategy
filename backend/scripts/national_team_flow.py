@@ -1,0 +1,542 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+国家队一级市场净申购资金总额（2024-01 起逐日历史）
+
+和其他两条线的分工：
+    量比（monitor_national_team）看二级市场成交额放大——谁都能放大，量化、套利、
+    散户跟风都算；份额净申赎（etf_share_flow）看单只 ETF 的一级市场申赎。
+    本模块把监控池里所有宽基 ETF 的「Δ份额 × 当日收盘价」按日加总，得到一条
+    「当日一级市场净申购资金总额」的连续曲线，回答两个问题：
+        今天到底有没有大资金在申购？历史上哪几天是真干活？
+
+    份额是一级市场口径，散户买不到——只能通过做市商申购，单笔通常上亿，
+    这是汇金/证金这类资金进场的标准路径。所以这条曲线比成交额干净得多：
+    2024-02-06、2024-09-24 之后那种量级，在曲线上是一眼能看出来的尖峰。
+
+口径与三个必须避开的坑：
+    1) 金额 = Δ份额 × 当日收盘价（ETF 净值≈收盘价）。申赎按 T 日净值成交，
+       这里用收盘价近似，方向和量级准确，绝对值和基金公司口径差几个百分点。
+    2) 每只 ETF 的**首个份额日**不计入。新发 ETF 成立首日会有一笔募集规模的
+       份额跳变（中证A500ETF 2024-10 首发就有几百亿），那是发行不是国家队买入，
+       计进去会造出一根假尖峰。
+    3) 中间缺一天（停牌/未披露）就跳过这次变动，**不跨日合并**。跨日合并会把
+       两天的申赎算成一天的巨量，直接顶穿阈值。
+    4) 只用不复权收盘价。份额是实际份额，配前复权价会把历史金额系统性算低
+       （宽基 ETF 每年分红 1~2%，前复权价在 2024 年那段会低 3~5%）。
+
+历史回补（实测，2026-12）：
+    上交所 query.sse.com.cn 逐日接口可回溯到 2024 年及更早，0.1s/天、8 并发，
+    700 个交易日约 10 秒；
+    深交所 scsj_fund_jjgm 区间导出，**45 天一段**（90 天段在 2024 年数据上会整体
+    失败，45 天稳定），4 并发，16 段约 5 秒。
+    两端都只在本地有缺口时才请求，补完落盘；之后每天只补新增的一两天。
+
+存储：
+    national_team_flow.json，只存关注标的的份额与收盘价
+    （20 只 × 700 天 ≈ 600KB）。不复用 share_history.json——那是全市场 900 只、
+    只有 60 天，既装不下长历史，也没必要每次都读写全市场。
+"""
+import json
+import os
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# 运行时数据目录：Docker 里由 ETF_DATA_DIR 指向持久卷（否则重建容器历史全丢）
+DATA_DIR = os.environ.get('ETF_DATA_DIR') or BASE_DIR
+FLOW_FILE = os.path.join(DATA_DIR, 'national_team_flow.json')
+
+# 统计起点：2024-01-01。再往前份额接口也能取，但没有必要——这一轮国家队
+# 进场从 2024-02 开始，2024 年初的基线足够把"平时有多少日常申赎"标定出来。
+HISTORY_START = '20240101'
+
+# 「国家队在干活」的单日阈值（全样本合计净申购，元）。
+# 定 100 亿的依据（2024-01~2026-12 实测 705 个交易日，见 --stats）：
+#   日净申购中位数 -1.8 亿、75 分位 +43 亿、90 分位 +110 亿——宽基 ETF 每天
+#   套利、做市的申赎本来就有几十亿，30 亿这种阈值会让 29% 的交易日都"在干活"，
+#   等于没有阈值。100 亿≈90 分位，一年约 24 天、每月 2 天，且只有 2024-02、
+#   2024-09、2025-04、2026-11 这几段真有大资金进场时才密集触发。
+#   注意它是 18 只宽基的合计口径，相对 1.5 万亿的池子只是 0.7%，并不算大。
+FLOW_ALERT = 100e8
+
+# 上交所逐日并发（接口实测 8 并发不报错）
+SH_WORKERS = 8
+# 深交所一段的天数与并发。45 天是实测的稳定上限；4 并发下 16 段约 5 秒，
+# 再高容易被站点判成异常请求（之前 90 天段就是这么整体失败的）。
+SZ_SEG_DAYS = 45
+SZ_WORKERS = 4
+# 价格并发
+PX_WORKERS = 6
+
+CONNECT_TIMEOUT = 5.0
+READ_TIMEOUT = 20.0
+HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                  '(KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+    'Referer': 'https://gu.qq.com/',
+}
+# 腾讯日线：param=代码,day,,,根数,  —— 注意末尾留空，不带 qfq 才是**不复权**
+CLOSE_URL = ('https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get'
+             '?param={},day,,,{},')
+
+# 回补的重试与限流
+BACKFILL_RETRY_SEC = 1800      # 失败后至少隔 30 分钟再试一次，防失败风暴
+PRICE_REFRESH_SEC = 3600       # 收盘价一天只变一次，1 小时内不重复拉
+
+_BF_LOCK = threading.Lock()
+_BF_STATE = {'running': False, 'lastTs': 0.0, 'lastMsg': '', 'lastCost': None}
+
+
+def _log(msg):
+    print(f'[flow] {msg}', file=sys.stderr, flush=True)
+
+
+def _bj_now():
+    """北京时间（服务器是 UTC，所有交易时段判断都必须显式换算）"""
+    return datetime.now(timezone.utc).astimezone(
+        timezone(timedelta(hours=8))).replace(tzinfo=None)
+
+
+def _price_target():
+    """应当已经拿到收盘价的最后一天。
+
+    15:05 之前当天的日线还没走完（腾讯返回的"收盘价"其实是现价），
+    拿它去乘份额变动会把当天金额算成一个盘中快照。所以收盘前只认到昨天。
+    """
+    now = _bj_now()
+    today = now.strftime('%Y%m%d')
+    closed = now.hour * 60 + now.minute >= 15 * 60 + 5
+    return today if closed else _shift(today, -1)
+
+
+# ------------------------------------------------------------------ 存取
+
+def _load():
+    try:
+        with open(FLOW_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return {'days': {}, 'prices': {}, 'meta': {}}
+
+
+_SAVE_LOCK = threading.Lock()
+
+
+def _save(payload):
+    with _SAVE_LOCK:
+        try:
+            tmp = FLOW_FILE + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(payload, f, ensure_ascii=False, separators=(',', ':'))
+            os.replace(tmp, FLOW_FILE)
+        except Exception as e:
+            _log(f'落盘失败: {type(e).__name__}: {e}')
+
+
+# ------------------------------------------------------------------ 日期
+
+def _workdays(start, end):
+    """[start, end] 区间内的工作日（节假日不过滤，接口返回空自然会被跳过）"""
+    out = []
+    d = datetime.strptime(start, '%Y%m%d')
+    e = datetime.strptime(end, '%Y%m%d')
+    while d <= e:
+        if d.weekday() < 5:
+            out.append(d.strftime('%Y%m%d'))
+        d += timedelta(days=1)
+    return out
+
+
+def _shift(day, offset):
+    try:
+        return (datetime.strptime(day, '%Y%m%d') + timedelta(days=offset)).strftime('%Y%m%d')
+    except Exception:
+        return day
+
+
+def _segments(start, end, span):
+    """把区间切成 span 天一段，返回 [(a, b), ...]（升序）"""
+    out = []
+    cur = datetime.strptime(end, '%Y%m%d')
+    lo = datetime.strptime(start, '%Y%m%d')
+    while cur >= lo:
+        a = max(lo, cur - timedelta(days=span))
+        out.append((a.strftime('%Y%m%d'), cur.strftime('%Y%m%d')))
+        cur = a - timedelta(days=1)
+    return out
+
+
+# ------------------------------------------------------------------ 回补
+
+def _backfill_sh(days, meta, sh_codes, start, today):
+    """上交所逐日回补。返回新增天数。"""
+    import etf_share_flow as sf
+    tried = set(meta.get('shTried') or [])
+    todo = []
+    for d in _workdays(start, today):
+        if d in tried:
+            continue
+        cur = days.get(d) or {}
+        # 只要这天已有任意一只关注沪市 ETF，就认为补过了。
+        # 不用「全部代码都在」判断：2024-10 才成立的中证A500ETF 在更早的日期
+        # 本来就不存在，按全量判断会让这些日期永远补不上、每轮重拉 700 天。
+        if any(c in cur for c in sh_codes):
+            tried.add(d)
+            continue
+        todo.append(d)
+    if not todo:
+        return 0, tried
+
+    t0 = time.time()
+    got = sf.fetch_sse_many(todo)
+    added = 0
+    for d in todo:
+        m = got.get(d)
+        if m:
+            row = days.setdefault(d, {})
+            for c in sh_codes:
+                if c in m:
+                    row[c] = m[c]
+            tried.add(d)
+            added += 1
+        elif d < _shift(today, -5):
+            # 历史日期拿不到 = 非交易日或该日未披露，标记掉避免每轮重试。
+            # 最近 5 天不标记：T 日份额当天盘后才披露，标记早了会永久缺这一天。
+            tried.add(d)
+    _log(f'上交所回补 {added}/{len(todo)} 天，耗时 {time.time() - t0:.1f}s')
+    return added, tried
+
+
+def _backfill_sz(days, meta, sz_codes, start, today):
+    """深交所分段回补。返回 (新增天数, 已尝试段集合)。"""
+    import concurrent.futures as _fut
+    import etf_share_flow as sf
+    tried = set(meta.get('szTried') or [])
+    segs = _segments(start, today, SZ_SEG_DAYS)
+    todo = []
+    for a, b in segs:
+        key = f'{a}_{b}'
+        if key in tried:
+            continue
+        # 段内任意一天有任意一只关注深市 ETF，就算这段拉过了。
+        # 深交所一次返回全市场全部交易日，命中一段就是整段都有。
+        hit = False
+        for d in _workdays(a, b):
+            row = days.get(d) or {}
+            if any(c in row for c in sz_codes):
+                hit = True
+                break
+        if hit:
+            tried.add(key)
+        else:
+            todo.append((a, b, key))
+    if not todo:
+        return 0, tried
+
+    t0 = time.time()
+    added = 0
+
+    def _one(seg):
+        a, b, key = seg
+        try:
+            return seg, sf.fetch_szse_range(a, b) or {}
+        except Exception as e:
+            _log(f'深交所 {a}~{b} 失败: {type(e).__name__}: {e}')
+            return seg, {}
+
+    with _fut.ThreadPoolExecutor(max_workers=SZ_WORKERS) as ex:
+        for (a, b, key), got in ex.map(_one, todo):
+            if got:
+                for d, m in got.items():
+                    row = days.setdefault(d, {})
+                    for c in sz_codes:
+                        if c in m:
+                            row[c] = m[c]
+                    added += 1
+                tried.add(key)
+            elif b < _shift(today, -5):
+                tried.add(key)
+    _log(f'深交所回补 {added} 天 / {len(todo)} 段，耗时 {time.time() - t0:.1f}s')
+    return added, tried
+
+
+def _refresh_prices(payload, symbols, force=False):
+    """补收盘价序列（腾讯日线 800 根 ≈ 3 年）。同一天只拉一次。"""
+    import concurrent.futures as _fut
+    import requests
+    prices = payload.setdefault('prices', {})
+    meta = payload.setdefault('meta', {})
+    target = _price_target()
+    if not force and meta.get('priceDate') == target:
+        return 0
+
+    def _one(s):
+        try:
+            r = requests.get(CLOSE_URL.format(s, 800), headers=HEADERS,
+                             timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
+            r.raise_for_status()
+            node = ((r.json() or {}).get('data') or {}).get(s) or {}
+            rows = node.get('day') or []
+            m = {}
+            for row in rows:
+                if len(row) < 3:
+                    continue
+                d = str(row[0]).replace('-', '')
+                # 未收盘时腾讯会给一根"当天"的未完成 bar，收盘价字段其实是现价，丢掉
+                if d > target:
+                    continue
+                try:
+                    m[d] = float(row[2])   # [日期,开,收,...]
+                except (TypeError, ValueError):
+                    continue
+            return s, m
+        except Exception as e:
+            _log(f'{s} 收盘价失败: {type(e).__name__}: {e}')
+            return s, {}
+
+    n = 0
+    with _fut.ThreadPoolExecutor(max_workers=PX_WORKERS) as ex:
+        for s, m in ex.map(_one, symbols):
+            if m:
+                prices.setdefault(s, {}).update(m)
+                n += 1
+    meta['priceDate'] = target
+    meta['priceTs'] = time.time()
+    return n
+
+
+def backfill(payload, symbols, start=HISTORY_START):
+    """补齐份额与收盘价。返回是否有更新。"""
+    days = payload.setdefault('days', {})
+    meta = payload.setdefault('meta', {})
+    # 一律用北京时间：服务器跑 UTC，早上 8 点前 UTC 还是前一天，
+    # 会少补一天、或者把"今天"判成未来。
+    today = _bj_now().strftime('%Y%m%d')
+    sh_codes = [s[2:] for s in symbols if s.startswith('sh')]
+    sz_codes = [s[2:] for s in symbols if s.startswith('sz')]
+    changed = 0
+    if sh_codes:
+        n, tried = _backfill_sh(days, meta, sh_codes, start, today)
+        meta['shTried'] = sorted(tried)
+        changed += n
+    if sz_codes:
+        n, tried = _backfill_sz(days, meta, sz_codes, start, today)
+        meta['szTried'] = sorted(tried)
+        changed += n
+    changed += _refresh_prices(payload, symbols)
+    if changed:
+        meta['lastBackfillTs'] = time.time()
+        meta['lastBackfillDay'] = today
+        _save(payload)
+    return changed
+
+
+# ------------------------------------------------------------------ 后台回补
+
+def backfill_state():
+    with _BF_LOCK:
+        return dict(_BF_STATE)
+
+
+def _maybe_background_backfill(symbols):
+    """历史有缺口时异步补，本次请求立即返回（不阻塞盘中监控）。"""
+    payload = _load()
+    days = payload.get('days') or {}
+    meta = payload.get('meta') or {}
+    today = _bj_now().strftime('%Y%m%d')
+    # 缺口判断：总天数、最新份额日、收盘价序列三者任一落后就该补
+    need = (len(days) < 200) or (max(days) < _shift(today, -3) if days else True) \
+        or (meta.get('priceDate') != _price_target())
+    if not need:
+        return False
+    with _BF_LOCK:
+        if _BF_STATE['running']:
+            return True
+        if time.time() - _BF_STATE['lastTs'] < BACKFILL_RETRY_SEC:
+            return False
+        _BF_STATE['running'] = True
+        _BF_STATE['lastTs'] = time.time()
+        _BF_STATE['lastMsg'] = '回补中'
+
+    def _run():
+        t0 = time.time()
+        msg = ''
+        try:
+            p = _load()
+            n = backfill(p, symbols)
+            msg = f'新增 {n} 天'
+            _log(f'后台回补完成：{msg}，耗时 {time.time() - t0:.1f}s')
+        except Exception as e:
+            msg = f'失败 {type(e).__name__}: {e}'
+            _log(f'后台回补{msg}')
+        finally:
+            with _BF_LOCK:
+                _BF_STATE['running'] = False
+                _BF_STATE['lastMsg'] = msg
+                _BF_STATE['lastCost'] = round(time.time() - t0, 1)
+
+    threading.Thread(target=_run, name='flow-backfill', daemon=True).start()
+    return True
+
+
+# ------------------------------------------------------------------ 计算
+
+def build_series(payload, symbols):
+    """逐日合计净申购。返回 [{date, net, cum, cover}, ...]（元）。
+
+    三条例行规则，都是踩过的坑：
+    1) prev 记 (日期, 份额)，只有「前一个有数据的日期正好是上一个交易日」才计入
+       变动，否则跳过——中间缺一天时跨日相减会把两天的量算成一天。
+    2) 每只 ETF 的首个份额日不计入（prev 为 None 自然跳过）：新发 ETF 成立首日
+       有一笔募集规模的份额跳变，中证A500ETF 2024-10 首发就几百亿，不是国家队。
+    3) 当日有已出现过的代码缺份额时（深市 T+1 才披露 T 日，傍晚前 days[T] 里只有
+       沪市），该日判为不完整、不输出。否则最右端会多出一根"只有沪市"的半根柱子，
+       看起来像当天申购量突然腰斩。数据补齐后下一次刷新会自动补上这一天。
+    """
+    days = payload.get('days') or {}
+    prices = payload.get('prices') or {}
+    ds = sorted(days)
+    prev = {}
+    miss = {}
+    out = []
+    cum = 0.0
+    for i, d in enumerate(ds):
+        prev_day = ds[i - 1] if i else None
+        row = days[d] or {}
+        present = {s[2:] for s in symbols if row.get(s[2:])}
+        # 期望集合只算「已经露过面、且没有连续 10 天失踪」的代码：
+        # 2024-10 才成立的 A500 在更早的日期本来就不该出现；真退市的也会在
+        # 10 个交易日后自动退出期望集合，不至于让后面的日子全部判成不完整。
+        expect = {c for c in prev if miss.get(c, 0) < 10}
+        complete = (not expect) or (len(present & expect) >= len(expect))
+
+        net = 0.0
+        cover = 0
+        for s in symbols:
+            code = s[2:]
+            sh = row.get(code)
+            if sh is None:
+                if code in prev:
+                    miss[code] = miss.get(code, 0) + 1
+                continue
+            miss[code] = 0
+            p = prev.get(code)
+            if p and p[0] == prev_day and p[1] > 0:
+                px = (prices.get(s) or {}).get(d)
+                if px:
+                    net += (sh - p[1]) * px
+                    cover += 1
+            prev[code] = (d, sh)
+        if complete and cover:
+            cum += net
+            out.append({'date': d, 'net': round(net, 0), 'cum': round(cum, 0),
+                        'cover': cover})
+    return out
+
+
+def summarize(series):
+    """阈值统计：今天算不算干活、最近一次是什么时候、近 20 日几次。"""
+    if not series:
+        return {'days': 0, 'activeDays': 0, 'activeRate': None,
+                'streak': 0, 'lastActive': None, 'active20': 0,
+                'todayNet': None, 'todayActive': False,
+                'cum': None, 'maxNet': None, 'maxDay': None}
+    last = series[-1]
+    act = [p for p in series if p['net'] >= FLOW_ALERT]
+    streak = 0
+    for p in reversed(series):
+        if p['net'] >= FLOW_ALERT:
+            streak += 1
+        else:
+            break
+    top = max(series, key=lambda p: p['net'])
+    return {
+        'days': len(series),
+        'activeDays': len(act),
+        'activeRate': round(len(act) / len(series), 3),
+        'streak': streak,
+        'lastActive': act[-1]['date'] if act else None,
+        'active20': sum(1 for p in series[-20:] if p['net'] >= FLOW_ALERT),
+        'todayNet': last['net'],
+        'todayActive': last['net'] >= FLOW_ALERT,
+        'cum': last['cum'],
+        'maxNet': top['net'],
+        'maxDay': top['date'],
+    }
+
+
+def get_flow(symbols, allow_backfill=False, with_series=True):
+    """给接口用：返回曲线 + 阈值统计。"""
+    payload = _load()
+    if allow_backfill:
+        backfill(payload, symbols)
+    else:
+        _maybe_background_backfill(symbols)
+    series = build_series(payload, symbols)
+    stats = summarize(series)
+    days = payload.get('days') or {}
+    meta = payload.get('meta') or {}
+    return {
+        'series': series if with_series else [],
+        'threshold': FLOW_ALERT,
+        'stats': stats,
+        'asOf': series[-1]['date'] if series else None,
+        'coverage': {
+            'first': min(days) if days else None,
+            'last': max(days) if days else None,
+            'days': len(days),
+            'symbols': len(symbols),
+        },
+        'backfill': backfill_state(),
+        'updatedAt': meta.get('lastBackfillDay'),
+    }
+
+
+# ------------------------------------------------------------------ CLI
+
+def _watch_symbols():
+    try:
+        import monitor_national_team as mnt
+        out = []
+        for grp in mnt.WATCH_GROUPS:
+            for s, _n in grp['etfs']:
+                if s not in out:
+                    out.append(s)
+        return out
+    except Exception:
+        return ['sh510300', 'sz159919', 'sh510310', 'sh510330', 'sz159338',
+                'sz159352', 'sz159361', 'sh512050', 'sh512100', 'sz159845',
+                'sh560010', 'sh588000', 'sh588080', 'sz159915', 'sz159949',
+                'sz159952', 'sh510500', 'sh510050']
+
+
+if __name__ == '__main__':
+    syms = _watch_symbols()
+    if '--stats' in sys.argv or '--backfill' in sys.argv:
+        t0 = time.time()
+        p = _load()
+        n = backfill(p, syms)
+        s = build_series(p, syms)
+        st = summarize(s)
+        print(json.dumps({'symbols': len(syms), 'added': n,
+                          'costSec': round(time.time() - t0, 1),
+                          'coverage': {'first': min(p['days']) if p['days'] else None,
+                                       'last': max(p['days']) if p['days'] else None,
+                                       'days': len(p['days'])},
+                          'stats': st}, ensure_ascii=False, indent=2))
+        if '--stats' in sys.argv and s:
+            nets = sorted(x['net'] / 1e8 for x in s)
+            import statistics
+            def q(f):
+                return nets[min(len(nets) - 1, int(len(nets) * f))]
+            print(f'日净申购(亿) 分位: p10={q(.1):.1f} p25={q(.25):.1f} '
+                  f'p50={q(.5):.1f} p75={q(.75):.1f} p90={q(.9):.1f} '
+                  f'p95={q(.95):.1f} p99={q(.99):.1f} max={nets[-1]:.1f}')
+            print('超过阈值的交易日（前 15）:')
+            for x in sorted(s, key=lambda y: -y['net'])[:15]:
+                print(f"  {x['date']}  {x['net']/1e8:+8.1f} 亿  cover={x['cover']}")
+    else:
+        print(json.dumps(get_flow(syms, allow_backfill=True), ensure_ascii=False)[:2000])
