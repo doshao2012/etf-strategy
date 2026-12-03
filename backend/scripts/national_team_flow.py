@@ -53,14 +53,17 @@ FLOW_FILE = os.path.join(DATA_DIR, 'national_team_flow.json')
 # 进场从 2024-02 开始，2024 年初的基线足够把"平时有多少日常申赎"标定出来。
 HISTORY_START = '20240101'
 
-# 「国家队在干活」的单日阈值（全样本合计净申购，元）。
-# 定 100 亿的依据（2024-01~2026-12 实测 705 个交易日，见 --stats）：
-#   日净申购中位数 -1.8 亿、75 分位 +43 亿、90 分位 +110 亿——宽基 ETF 每天
-#   套利、做市的申赎本来就有几十亿，30 亿这种阈值会让 29% 的交易日都"在干活"，
-#   等于没有阈值。100 亿≈90 分位，一年约 24 天、每月 2 天，且只有 2024-02、
-#   2024-09、2025-04、2026-11 这几段真有大资金进场时才密集触发。
-#   注意它是 18 只宽基的合计口径，相对 1.5 万亿的池子只是 0.7%，并不算大。
-FLOW_ALERT = 100e8
+# 「国家队在操作」的单日阈值（全样本合计净申赎，元）。**买卖双向**：
+#   net >= +50 亿 视为买入，net <= -50 亿 视为卖出，两者都算一次操作。
+# 定 50 亿的依据（2024-01~2026-12 实测 705 个交易日，见 --stats）：
+#   日净申购中位数 -1.8 亿，|净申赎| 的 50 分位 41 亿、70 分位 78 亿。
+#   50 亿≈双向 44% 的交易日（买 160 天 / 卖 150 天），峰值是 2025-04-08
+#   的 +1018 亿和另一端的 -1393 亿。
+#   这是"看到资金在动"的档位，不是"罕见信号"的档位：宽基 ETF 每天套利、
+#   做市的申赎本身就有几十亿，所以 50 亿更像一条分界线——超过它的日子，
+#   量级已经从日常噪声抬到了真金白银搬仓。要看极端日子就把阈值往上调。
+#   注意是 18 只宽基的合计口径，相对 1.5 万亿的池子只是 0.3%，并不算大。
+FLOW_ALERT = 50e8
 
 # 上交所逐日并发（接口实测 8 并发不报错）
 SH_WORKERS = 8
@@ -445,30 +448,45 @@ def summarize(series):
     """阈值统计：今天算不算干活、最近一次是什么时候、近 20 日几次。"""
     if not series:
         return {'days': 0, 'activeDays': 0, 'activeRate': None,
-                'streak': 0, 'lastActive': None, 'active20': 0,
-                'todayNet': None, 'todayActive': False,
-                'cum': None, 'maxNet': None, 'maxDay': None}
+                'buyDays': 0, 'sellDays': 0,
+                'streak': 0, 'streakDir': None, 'lastActive': None, 'lastActiveDir': None,
+                'active20': 0, 'todayNet': None, 'todayActive': False, 'todayDir': None,
+                'cum': None, 'maxNet': None, 'maxDay': None,
+                'minNet': None, 'minDay': None}
     last = series[-1]
-    act = [p for p in series if p['net'] >= FLOW_ALERT]
+    # 双向：买入（净申购）和卖出（净赎回）都算国家队的一次操作
+    act = [p for p in series if abs(p['net']) >= FLOW_ALERT]
+    buys = [p for p in series if p['net'] >= FLOW_ALERT]
+    sells = [p for p in series if p['net'] <= -FLOW_ALERT]
     streak = 0
     for p in reversed(series):
-        if p['net'] >= FLOW_ALERT:
+        if abs(p['net']) >= FLOW_ALERT:
             streak += 1
         else:
             break
     top = max(series, key=lambda p: p['net'])
+    # 最近一次操作的方向，前端直接显示「买入/卖出」而不是让人自己看正负
+    last_act = act[-1] if act else None
     return {
         'days': len(series),
         'activeDays': len(act),
         'activeRate': round(len(act) / len(series), 3),
+        'buyDays': len(buys),
+        'sellDays': len(sells),
         'streak': streak,
-        'lastActive': act[-1]['date'] if act else None,
-        'active20': sum(1 for p in series[-20:] if p['net'] >= FLOW_ALERT),
+        'streakDir': ('buy' if last['net'] > 0 else 'sell') if streak else None,
+        'lastActive': last_act['date'] if last_act else None,
+        'lastActiveDir': ('buy' if last_act['net'] > 0 else 'sell') if last_act else None,
+        'active20': sum(1 for p in series[-20:] if abs(p['net']) >= FLOW_ALERT),
         'todayNet': last['net'],
-        'todayActive': last['net'] >= FLOW_ALERT,
+        'todayActive': abs(last['net']) >= FLOW_ALERT,
+        'todayDir': ('buy' if last['net'] > 0 else 'sell') if abs(last['net']) >= FLOW_ALERT else None,
         'cum': last['cum'],
         'maxNet': top['net'],
         'maxDay': top['date'],
+        # 卖出方向的极值，跟 maxNet 一起看才知道搬仓的上下限
+        'minNet': min(series, key=lambda p: p['net'])['net'],
+        'minDay': min(series, key=lambda p: p['net'])['date'],
     }
 
 

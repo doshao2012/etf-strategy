@@ -1,12 +1,12 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Card, CardContent } from '@/components/ui/card';
 import {
   Bar, Cell, CartesianGrid, ComposedChart, Line, ReferenceLine,
   ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from 'recharts';
-import type { NationalTeamFlow } from '@/lib/api';
+import type { FlowDir, NationalTeamFlow } from '@/lib/api';
 
 // 元 → 亿元，带符号。这里刻意不省略小数位：日常的 ±3 亿也要看得出来，
 // 不然图上"今天没动静"和"今天小幅赎回"会长得一样。
@@ -39,10 +39,17 @@ type Range = 'all' | '1y' | '3m';
 const RANGE_LABEL: Record<Range, string> = { all: '全部', '1y': '近1年', '3m': '近3月' };
 const RANGE_DAYS: Record<Range, number> = { all: 99999, '1y': 244, '3m': 60 };
 
-// 柱状图的纵轴上限（亿元）。不截断的话，最大值 1018 亿、最小值 -1563 亿会把
+// 柱状图的纵轴上限（亿元）。不截断的话，最大值 1018 亿、最小值 -1393 亿会把
 // 日常 ±50 亿压成一条线，阈值线和柱子穿没穿过根本分不出来。超出部分照样被
 // Tooltip 读到真实值，只是画不下——宁可"爆表"也不牺牲日常波动的可读性。
 const Y_CAP = 500;
+
+// 方向标签：买卖双向，两个方向用不同颜色，跟柱子的红绿一致
+function dirLabel(dir: FlowDir | null) {
+  if (dir === 'buy') return { text: '买入', cls: 'bg-red-500 text-white' };
+  if (dir === 'sell') return { text: '卖出', cls: 'bg-emerald-600 text-white' };
+  return { text: '未达阈值', cls: 'bg-slate-100 text-slate-500' };
+}
 
 export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow }) {
   const [range, setRange] = useState<Range>('all');
@@ -59,40 +66,69 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
     }));
   }, [series, range]);
 
-  // 每个月取第一根做刻度：705 个点全标会糊成一片；按季度抽一格正好 12 个标签。
+  // 轴宽：手机 310px、桌面 1200px，能塞下的日期标签差三倍。用 ResizeObserver
+  // 量实际宽度再定抽稀步长——固定「每 3 个月一个」在近3月视图里只剩 1 个标签，
+  // 在手机上又会糊成一片。
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(1200);
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver((entries) => {
+      const w = entries[0]?.contentRect.width;
+      if (w) setWidth(w);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // 每个月取第一根做刻度（705 个点全标会糊成一片），再按宽度抽稀。
   const ticks = useMemo(() => {
-    const out: string[] = [];
+    const firsts: string[] = [];
     let last = '';
     for (const p of view) {
       const m = p.date.slice(0, 6);
       if (m !== last) {
-        out.push(p.date);
+        firsts.push(p.date);
         last = m;
       }
     }
-    return out.filter((_, i) => i % 3 === 0);
-  }, [view]);
+    // "2024-01" 这类标签约 44px，留点间距按 60px 一个算
+    const maxLabels = Math.max(2, Math.min(12, Math.floor(width / 60)));
+    const step = Math.max(1, Math.ceil(firsts.length / maxLabels));
+    return firsts.filter((_, i) => i % step === 0);
+  }, [view, width]);
 
   const thYi = threshold / 1e8;
-  const active = stats.todayActive;
   const hasData = view.length > 0;
   const clipped = view.some((p) => Math.abs(p.net) > Y_CAP);
+  const today = dirLabel(stats.todayDir);
+  const lastAct = dirLabel(stats.lastActiveDir);
 
+  // 上下两张图共用同一个浮层，点累计曲线看到的就是点柱子看到的那一份数据。
+  // 累计单列一行，是因为「今天搬了多少」和「这两年攒了多少」是两个量级的数，
+  // 混在一行看容易把 30 亿当成 3000 亿。
   const tip = ({ active: on, payload }: { active?: boolean; payload?: any[] }) => {
     if (!on || !payload || !payload.length) return null;
     const p = payload[0].payload as { date: string; net: number; cum: number; cover: number };
+    const hit = Math.abs(p.net) >= thYi;
+    const dir: FlowDir | null = !hit ? null : p.net > 0 ? 'buy' : 'sell';
+    const d = dirLabel(dir);
     return (
-      <div className="rounded-md bg-white/95 px-2 py-1.5 shadow-md ring-1 ring-slate-200 text-[10px]">
-        <p className="font-medium text-slate-600 mb-0.5">{md(p.date)}</p>
+      <div className="rounded-md bg-white/95 px-2 py-1.5 shadow-md ring-1 ring-slate-200 text-[10px] leading-relaxed">
+        <div className="flex items-center gap-1.5 mb-0.5">
+          <span className="font-medium text-slate-600 tabular-nums">{md(p.date)}</span>
+          <span className={`px-1 rounded text-[9px] ${d.cls}`}>{d.text}</span>
+        </div>
         <p className={netCls(p.net)}>
-          当日净申购{' '}
+          当日净申赎{' '}
           <span className="font-bold tabular-nums">
             {p.net > 0 ? '+' : ''}
             {p.net.toFixed(1)} 亿
           </span>
         </p>
         <p className="text-blue-500">
-          累计{' '}
+          累计净申赎{' '}
           <span className="font-bold tabular-nums">
             {p.cum > 0 ? '+' : ''}
             {p.cum.toFixed(0)} 亿
@@ -114,10 +150,10 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
           </span>
           <span
             className={`px-1.5 py-0.5 rounded text-[10px] font-medium ${
-              active ? 'bg-red-500 text-white' : 'bg-slate-100 text-slate-500'
+              stats.todayActive ? today.cls : 'bg-slate-100 text-slate-500'
             }`}
           >
-            {active ? '国家队在干活' : '常态'}
+            {stats.todayActive ? `国家队${today.text} ${thYi.toFixed(0)} 亿+` : '常态'}
           </span>
           <div className="ml-auto flex items-center gap-1">
             {(Object.keys(RANGE_LABEL) as Range[]).map((r) => (
@@ -143,8 +179,8 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
             </p>
           </div>
           <div className="rounded-lg bg-slate-50 px-2.5 py-1.5">
-            <p className="text-[9px] text-slate-400 mb-0.5">干活阈值</p>
-            <p className="text-base font-bold tabular-nums text-slate-700">{thYi.toFixed(0)} 亿</p>
+            <p className="text-[9px] text-slate-400 mb-0.5">操作阈值（买卖双向）</p>
+            <p className="text-base font-bold tabular-nums text-slate-700">±{thYi.toFixed(0)} 亿</p>
             <p className="text-[9px] text-slate-400 tabular-nums">
               历史触发 {stats.activeDays} 天
               {stats.activeRate != null ? ` · ${(stats.activeRate * 100).toFixed(0)}%` : ''}
@@ -157,9 +193,9 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
             </p>
             <p className="text-[9px] text-slate-400 tabular-nums">
               {stats.streak > 1
-                ? `已连续 ${stats.streak} 天`
+                ? `已连续 ${stats.streak} 天${stats.streakDir === 'sell' ? '卖出' : '买入'}`
                 : stats.lastActive
-                  ? `上次 ${md(stats.lastActive)}`
+                  ? `上次 ${md(stats.lastActive)} ${lastAct.text}`
                   : '—'}
             </p>
           </div>
@@ -171,7 +207,7 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
           </div>
         </div>
 
-        {/* 上：每日净申购柱（左轴 ±500 亿）；下：累计净申赎线。两个量纲差一个数量级，
+        {/* 上：每日净申赎柱（左轴 ±500 亿）；下：累计净申赎线。两个量纲差一个数量级，
             共用一根轴的话柱子会被压成一条线，所以拆成上下两张、x 轴对齐。 */}
         {hasData ? (
           <>
@@ -189,12 +225,24 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
                     tickLine={false}
                     width={40}
                   />
-                  <Tooltip cursor={{ fill: 'rgba(148,163,184,0.12)' }} content={tip} />
+                  <Tooltip
+                    cursor={{ fill: 'rgba(148,163,184,0.12)' }}
+                    content={tip}
+                    wrapperStyle={{ outline: 'none', zIndex: 20 }}
+                  />
                   <ReferenceLine y={thYi} stroke="#dc2626" strokeDasharray="4 3" strokeOpacity={0.65} />
+                  <ReferenceLine y={-thYi} stroke="#059669" strokeDasharray="4 3" strokeOpacity={0.65} />
                   <ReferenceLine y={0} stroke="#cbd5e1" />
                   <Bar dataKey="net" isAnimationActive={false}>
                     {view.map((p, i) => (
-                      <Cell key={i} fill={p.net >= 0 ? '#ef4444' : '#10b981'} />
+                      // 超过阈值的柱子画满色、没到的削到一半透明：44% 的交易日都会
+                      // 过 ±50 亿这条线，二值化的"在干活/没干活"已经没有区分度，
+                      // 靠深浅反而能一眼看出哪几段是真在搬仓。
+                      <Cell
+                        key={i}
+                        fill={p.net >= 0 ? '#ef4444' : '#10b981'}
+                        fillOpacity={Math.abs(p.net) >= thYi ? 1 : 0.5}
+                      />
                     ))}
                   </Bar>
                 </ComposedChart>
@@ -202,8 +250,9 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
             </div>
 
             {/* 累计：单独一条带子，只保留零轴、不做刻度。不填充面积——
-                cum 全为负时 baseValue=0 会把整块区域填成实心，反而看不出曲线。 */}
-            <div className="h-[70px] mt-0.5">
+                cum 全为负时 baseValue=0 会把整块区域填成实心，反而看不出曲线。
+                这里也挂同一份 Tooltip：点曲线能看到当天的累计值和当日净申赎。 */}
+            <div className="h-[78px] mt-0.5" ref={wrapRef}>
               <ResponsiveContainer width="100%" height="100%">
                 <ComposedChart data={view} margin={{ top: 4, right: 4, bottom: 0, left: 0 }}>
                   <XAxis
@@ -222,7 +271,11 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
                     width={40}
                     domain={['dataMin', 'dataMax']}
                   />
-                  <Tooltip content={() => null} />
+                  <Tooltip
+                    cursor={{ stroke: '#94a3b8', strokeDasharray: '3 3' }}
+                    content={tip}
+                    wrapperStyle={{ outline: 'none', zIndex: 20 }}
+                  />
                   <ReferenceLine y={0} stroke="#cbd5e1" strokeDasharray="3 3" />
                   <Line
                     type="monotone"
@@ -230,6 +283,7 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
                     stroke="#3b82f6"
                     strokeWidth={1.5}
                     dot={false}
+                    activeDot={{ r: 3, fill: '#3b82f6' }}
                     isAnimationActive={false}
                   />
                 </ComposedChart>
@@ -258,17 +312,21 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
           </span>
           <span className="flex items-center gap-1">
             <span className="inline-block w-3 border-t border-dashed border-red-500" />
-            阈值 {thYi.toFixed(0)} 亿
+            ±{thYi.toFixed(0)} 亿阈值
           </span>
+          <span className="hidden sm:inline">柱子深色 = 该日越过阈值</span>
           {clipped && <span className="text-slate-400">纵轴截断 ±{Y_CAP} 亿，极端日看提示</span>}
           <span className="ml-auto tabular-nums">
             份额 T+1 披露 · 截至 {md(coverage.last)} · {coverage.days} 个交易日
           </span>
         </div>
         <p className="mt-1 text-[9px] leading-relaxed text-slate-400">
-          阈值 {thYi.toFixed(0)} 亿 ≈ 历史 90 分位（一年约 24 天）：宽基 ETF 每天套利、做市的申赎本就有几十亿，
-          阈值定低了等于天天&ldquo;在干活&rdquo;。曲线只统计一级市场申赎，不含二级市场直接买入；
-          2024-10 起纳入 4 只中证A500ETF，之前是 14 只，跨期比较时留意口径变化。
+          买卖双向：单日净申购 ≥ {thYi.toFixed(0)} 亿记一次买入（{stats.buyDays} 天），净赎回 ≥{' '}
+          {thYi.toFixed(0)} 亿记一次卖出（{stats.sellDays} 天），合计 {stats.activeDays}/
+          {stats.days} 个交易日（
+          {stats.activeRate != null ? `${(stats.activeRate * 100).toFixed(0)}%` : '—'}）。
+          曲线只统计一级市场申赎，不含二级市场直接买入；2024-10 起纳入 4 只中证A500ETF，
+          之前是 14 只，跨期比较时留意口径变化。
         </p>
       </CardContent>
     </Card>

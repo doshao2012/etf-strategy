@@ -485,25 +485,35 @@ export interface NationalTeamFlowPoint {
   cover: number;
 }
 
+export type FlowDir = 'buy' | 'sell';
+
 export interface NationalTeamFlow {
   series: NationalTeamFlowPoint[];
-  /** 「国家队在干活」的单日阈值（元） */
+  /** 「国家队在操作」的单日阈值（元）。买卖双向，±threshold 都算 */
   threshold: number;
   stats: {
     days: number;
-    /** 历史上超过阈值的交易日数 */
+    /** 历史上触发阈值的交易日数（买入 + 卖出） */
     activeDays: number;
     activeRate: number | null;
-    /** 连续超阈值天数（截至最新一日） */
+    /** 触发日中买入 / 卖出的天数 */
+    buyDays: number;
+    sellDays: number;
+    /** 连续触发天数（截至最新一日，买卖都算） */
     streak: number;
+    streakDir: FlowDir | null;
     lastActive: string | null;
-    /** 近 20 个交易日里超阈值几天 */
+    lastActiveDir: FlowDir | null;
+    /** 近 20 个交易日里触发几天 */
     active20: number;
     todayNet: number | null;
     todayActive: boolean;
+    todayDir: FlowDir | null;
     cum: number | null;
     maxNet: number | null;
     maxDay: string | null;
+    minNet: number | null;
+    minDay: string | null;
   };
   asOf: string | null;
   coverage: { first: string | null; last: string | null; days: number; symbols: number };
