@@ -347,8 +347,12 @@ def _maybe_background_backfill(symbols):
     days = payload.get('days') or {}
     meta = payload.get('meta') or {}
     today = _bj_now().strftime('%Y%m%d')
-    # 缺口判断：总天数、最新份额日、收盘价序列三者任一落后就该补
-    need = (len(days) < 200) or (max(days) < _shift(today, -3) if days else True) \
+    # 缺口判断：总天数、最新份额日、收盘价序列三者任一落后就该补。
+    # 最新份额日要求等于今天（工作日内），不能放宽成"落后 3 天"——
+    # 份额是每天披露的，放宽成 3 天会让曲线在周一、周二一直停在周五，
+    # 直到周三才补。允许重试的代价只是每 30 分钟一个上交所请求。
+    stale_share = (not days) or (max(days) < today and _bj_now().weekday() < 5)
+    need = (len(days) < 200) or stale_share \
         or (meta.get('priceDate') != _price_target())
     if not need:
         return False
