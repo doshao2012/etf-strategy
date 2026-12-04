@@ -953,7 +953,7 @@ def main():
         for symbol, row in ex.map(_work, symbols):
             rows_by_symbol[symbol] = row
 
-    # ---- 一级市场净申赎（份额口径，T+1 披露）----
+    # ---- 一级市场净申赎（份额口径，T 日盘后披露）----
     # 与量比完全独立的一条线：量比看二级市场成交，净申赎看一级市场真实申购赎回。
     # 份额数据由 etf_share_flow 负责抓取/累积/回补，这里的失败一律降级为 None，
     # 绝不影响量比主逻辑（份额源不可用是很常见的，深交所站点尤其不稳）。
@@ -983,8 +983,9 @@ def main():
         if share_map:
             asofs = [v.get('asOf') for v in share_map.values() if v.get('asOf')]
             share_asof = max(asofs) if asofs else None
-            # 沪深披露时点不同：上交所 T 日盘后就有，深交所 T+1 傍晚才更新，
-            # 所以同一次监控里两端 asOf 会差一天，单独给出最早那天，前端显示成区间。
+            # 沪深披露时点不同：上交所 T 日盘后（20 点前后）就有，深交所当晚
+            # 更晚才更新，所以同一次监控里两端 asOf 可能差一天，单独给出最早那天，
+            # 前端显示成区间。
             share_asof_min = min(asofs) if asofs else None
             ds = [v.get('days') for v in share_map.values() if v.get('days')]
             share_days = max(ds) if ds else None
@@ -1011,7 +1012,7 @@ def main():
         items = [rows_by_symbol.get(s) or {
             'symbol': s, 'name': n, 'state': '数据不足', 'error': '未返回'}
             for s, n in grp['etfs']]
-        # 挂上净申赎（一级市场份额口径，T+1 披露）
+        # 挂上净申赎（一级市场份额口径，T 日盘后披露）
         # 金额和份额一起给：金额=Δ份额×收盘价，会被单价放大；
         # 份额才是申赎行为本身，也是交易所官方口径，两个并列才能对照。
         for it in items:

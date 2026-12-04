@@ -986,6 +986,30 @@ export default function ETFRotationPage() {
     loadConfigs();
   }, [currentStrategy]);
 
+  // 份额补齐是后台异步跑完才落盘的：当晚沪市先到、深市晚几个小时，页面会先
+  // 拿到「12-04 待深市披露」的状态。补完静默刷新一次，省得让人自己按 F5。
+  // 只跟着 backfill.running 走，跑完（running=false）自然停，最多 4 次。
+  const ntFlowRunning = nationalTeamData?.data?.flow?.backfill?.running ?? false;
+  const ntRetryRef = useRef(0);
+  useEffect(() => {
+    if (currentStrategy !== 'nationalTeam' || !ntFlowRunning) return;
+    if (ntRetryRef.current >= 4) return;
+    ntRetryRef.current += 1;
+    const timer = setTimeout(async () => {
+      try {
+        const nt = await getNationalTeam();
+        setNationalTeamData(nt as NationalTeamResponse);
+      } catch {
+        /* 静默失败，下一次进页面再说 */
+      }
+    }, 8000);
+    return () => clearTimeout(timer);
+  }, [currentStrategy, ntFlowRunning]);
+  // 切到别的策略再回来时重新计数
+  useEffect(() => {
+    if (currentStrategy !== 'nationalTeam') ntRetryRef.current = 0;
+  }, [currentStrategy]);
+
   const isOversoldMode = currentStrategy === 'oversold';
   const isMeanReversionMode = currentStrategy === 'meanReversion';
   const isMa200TrendMode = currentStrategy === 'ma200Trend';

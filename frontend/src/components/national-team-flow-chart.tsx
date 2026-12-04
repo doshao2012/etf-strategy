@@ -317,9 +317,15 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
           <span className="hidden sm:inline">柱子深色 = 该日越过阈值</span>
           {clipped && <span className="text-slate-400">纵轴截断 ±{Y_CAP} 亿，极端日看提示</span>}
           <span className="ml-auto tabular-nums">
-            份额 T+1 披露 · 截至 {md(coverage.last)} · {coverage.days} 个交易日
-            {pending ? ` · ${md(pending)} 待深市披露` : ''}
+            {/* 用 asOf 而不是 coverage.last：后者可能停在只有沪市的那一天，
+                和曲线末端对不上（显示"截至 12-04"但线只到 12-03） */}
+            份额当日盘后披露（深市偏晚）· 截至 {md(asOf)} · {series.length} 个交易日
           </span>
+          {pending && (
+            <span className="px-1 rounded bg-amber-100 text-amber-700 tabular-nums">
+              {md(pending)} 待深市披露
+            </span>
+          )}
         </div>
         <p className="mt-1 text-[9px] leading-relaxed text-slate-400">
           买卖双向：单日净申购 ≥ {thYi.toFixed(0)} 亿记一次买入（{stats.buyDays} 天），净赎回 ≥{' '}

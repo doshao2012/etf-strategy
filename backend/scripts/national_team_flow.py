@@ -371,14 +371,21 @@ def _maybe_background_backfill(symbols):
     # 份额是每天披露的，放宽成 3 天会让曲线在周一、周二一直停在周五，
     # 直到周三才补。允许重试的代价只是每 30 分钟一个上交所请求。
     stale_share = (not days) or (max(days) < today and _bj_now().weekday() < 5)
-    need = (len(days) < 200) or stale_share \
+    # 最近一天「只有沪市、缺深市」也算缺口：当晚 22 点沪市已落盘、深市还没到，
+    # 只看 max(days) 会认为今天已经补过了，深市那份到了也不会再拉。
+    gap = recent_gap(days, symbols)
+    need = (len(days) < 200) or stale_share or bool(gap) \
         or (meta.get('priceDate') != _price_target())
     if not need:
         return False
     with _BF_LOCK:
         if _BF_STATE['running']:
             return True
-        if time.time() - _BF_STATE['lastTs'] < BACKFILL_RETRY_SEC:
+        # 等深市那份数据时不能用 30 分钟节流：沪市 20 点前后落盘、深市要到
+        # 深夜，中间这段时间每半小时才试一次，22 点打开页面会一直看到昨天的数。
+        # 有 gap 就 5 分钟一试探，成本是每 5 分钟一个区间请求（约 3 秒）。
+        retry = 300 if gap else BACKFILL_RETRY_SEC
+        if time.time() - _BF_STATE['lastTs'] < retry:
             return False
         _BF_STATE['running'] = True
         _BF_STATE['lastTs'] = time.time()
@@ -415,9 +422,9 @@ def build_series(payload, symbols):
        变动，否则跳过——中间缺一天时跨日相减会把两天的量算成一天。
     2) 每只 ETF 的首个份额日不计入（prev 为 None 自然跳过）：新发 ETF 成立首日
        有一笔募集规模的份额跳变，中证A500ETF 2024-10 首发就几百亿，不是国家队。
-    3) 当日有已出现过的代码缺份额时（深市 T+1 才披露 T 日，傍晚前 days[T] 里只有
-       沪市），该日判为不完整、不输出。否则最右端会多出一根"只有沪市"的半根柱子，
-       看起来像当天申购量突然腰斩。数据补齐后下一次刷新会自动补上这一天。
+    3) 当日有已出现过的代码缺份额时（沪市当晚就有、深市要更晚，这中间 days[T]
+       里只有 10 只沪市），该日判为不完整、不输出。否则最右端会多出一根"只有沪市"
+       的半根柱子，看起来像当天申购量突然腰斩。深市那份到了之后下一次刷新会自动补上。
     """
     days = payload.get('days') or {}
     prices = payload.get('prices') or {}
@@ -506,23 +513,31 @@ def summarize(series):
     }
 
 
-def pending_day(payload, symbols):
-    """曲线停更的原因：最近一天只有沪市、缺深市时返回那一天。
+def recent_gap(days, symbols, n=2):
+    """最近 n 个有数据的交易日里，连着「只有一市」的第一天。
 
-    深市份额 T+1 傍晚才披露，沪市当晚就有。这中间的几个小时里 days[今天]
-    只有 10 只沪市代码，build_series 会判定不完整而跳过——前端据此提示
-    「某日待深市披露」，免得让人以为数据没更新。
+    沪深披露时点不同：上交所 T 日盘后（20 点前后）就有，深交所晚一些，
+    通常当晚深夜才齐。这中间的几个小时里 days[今天] 只有 10 只沪市代码，
+    build_series 判定不完整会跳过这一天——既要用它做「待披露」提示，
+    也要用它当作「该再补一次」的信号，否则深市那份当晚到了也进不来：
+    max(days) 已经是今天，`stale_share` 判不出缺口。
     """
-    days = payload.get('days') or {}
-    sz_codes = [s[2:] for s in symbols if s.startswith('sz')]
-    if not sz_codes:
+    sh_codes = {s[2:] for s in symbols if s.startswith('sh')}
+    sz_codes = {s[2:] for s in symbols if s.startswith('sz')}
+    if not (sh_codes and sz_codes):
         return None
-    for d in sorted(days, reverse=True)[:5]:
+    for d in sorted(days, reverse=True)[:n]:
         row = days.get(d) or {}
-        if any(c in row for c in sz_codes):
-            return None
-        return d
+        has_sh = any(c in row for c in sh_codes)
+        has_sz = any(c in row for c in sz_codes)
+        if has_sh != has_sz:
+            return d
     return None
+
+
+def pending_day(payload, symbols):
+    """曲线停更的原因：最近一天只有沪市、缺深市时返回那一天。"""
+    return recent_gap(payload.get('days') or {}, symbols)
 
 
 def get_flow(symbols, allow_backfill=False, with_series=True):
