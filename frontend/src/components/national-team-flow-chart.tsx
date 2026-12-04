@@ -53,7 +53,7 @@ function dirLabel(dir: FlowDir | null) {
 
 export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow }) {
   const [range, setRange] = useState<Range>('all');
-  const { series, threshold, stats, asOf, coverage } = flow;
+  const { series, threshold, stats, asOf, coverage, pending } = flow;
 
   // 图表只吃亿元，避免轴刻度出现 10 位数
   const view = useMemo(() => {
@@ -318,6 +318,7 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
           {clipped && <span className="text-slate-400">纵轴截断 ±{Y_CAP} 亿，极端日看提示</span>}
           <span className="ml-auto tabular-nums">
             份额 T+1 披露 · 截至 {md(coverage.last)} · {coverage.days} 个交易日
+            {pending ? ` · ${md(pending)} 待深市披露` : ''}
           </span>
         </div>
         <p className="mt-1 text-[9px] leading-relaxed text-slate-400">

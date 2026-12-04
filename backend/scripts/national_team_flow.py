@@ -220,11 +220,20 @@ def _backfill_sz(days, meta, sz_codes, start, today):
     tried = set(meta.get('szTried') or [])
     segs = _segments(start, today, SZ_SEG_DAYS)
     todo = []
+    # 最近 3 天内的段每次重拉。
+    # 原来"段内任意一天有数据就算拉过"有个致命后果：段是按 today 往前切的，
+    # 最新一段里 12-01、12-02 早就有数据，于是整段被判成已补、最新一天
+    # （12-03）永远进不来——曲线就永久停在 12-02。深交所一次返回整段，
+    # 重拉 45 天只要 3~4 秒，每天多这一次完全可以接受。
+    fresh_after = _shift(today, -3)
     for a, b in segs:
         key = f'{a}_{b}'
+        if b >= fresh_after:
+            todo.append((a, b, key))
+            continue
         if key in tried:
             continue
-        # 段内任意一天有任意一只关注深市 ETF，就算这段拉过了。
+        # 历史段：段内任意一天有任意一只关注深市 ETF，就认为补过。
         # 深交所一次返回全市场全部交易日，命中一段就是整段都有。
         hit = False
         for d in _workdays(a, b):
@@ -255,13 +264,20 @@ def _backfill_sz(days, meta, sz_codes, start, today):
             if got:
                 for d, m in got.items():
                     row = days.setdefault(d, {})
+                    had = any(c in row for c in sz_codes)
                     for c in sz_codes:
                         if c in m:
                             row[c] = m[c]
-                    added += 1
+                    if not had:
+                        added += 1
                 tried.add(key)
+                latest = max(got) if got else None
+                if latest and (meta.get('szLast') or '') < latest:
+                    meta['szLast'] = latest
             elif b < _shift(today, -5):
                 tried.add(key)
+    if len(tried) > 300:
+        tried = set(sorted(tried)[-300:])
     _log(f'深交所回补 {added} 天 / {len(todo)} 段，耗时 {time.time() - t0:.1f}s')
     return added, tried
 
@@ -490,6 +506,25 @@ def summarize(series):
     }
 
 
+def pending_day(payload, symbols):
+    """曲线停更的原因：最近一天只有沪市、缺深市时返回那一天。
+
+    深市份额 T+1 傍晚才披露，沪市当晚就有。这中间的几个小时里 days[今天]
+    只有 10 只沪市代码，build_series 会判定不完整而跳过——前端据此提示
+    「某日待深市披露」，免得让人以为数据没更新。
+    """
+    days = payload.get('days') or {}
+    sz_codes = [s[2:] for s in symbols if s.startswith('sz')]
+    if not sz_codes:
+        return None
+    for d in sorted(days, reverse=True)[:5]:
+        row = days.get(d) or {}
+        if any(c in row for c in sz_codes):
+            return None
+        return d
+    return None
+
+
 def get_flow(symbols, allow_backfill=False, with_series=True):
     """给接口用：返回曲线 + 阈值统计。"""
     payload = _load()
@@ -513,6 +548,8 @@ def get_flow(symbols, allow_backfill=False, with_series=True):
             'symbols': len(symbols),
         },
         'backfill': backfill_state(),
+        # 有沪市、缺深市的最近日期（通常就是"今天"或"昨天"），前端提示用
+        'pending': pending_day(payload, symbols),
         'updatedAt': meta.get('lastBackfillDay'),
     }
 

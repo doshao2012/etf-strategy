@@ -518,6 +518,8 @@ export interface NationalTeamFlow {
   asOf: string | null;
   coverage: { first: string | null; last: string | null; days: number; symbols: number };
   backfill?: { running: boolean; lastMsg: string; lastCost: number | null } | null;
+  /** 有沪市、缺深市的最近日期（深市 T+1 更晚披露），曲线停更时提示用 */
+  pending?: string | null;
   updatedAt: string | null;
 }
 
