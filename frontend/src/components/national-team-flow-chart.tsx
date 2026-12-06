@@ -34,6 +34,14 @@ function ym(d: string) {
   return `${d.slice(0, 4)}-${d.slice(4, 6)}`;
 }
 
+// 指数线颜色：刻意避开资金曲线的蓝（#3b82f6）和柱子的红绿，
+// 三条线同屏时能一眼分清哪条是钱、哪条是价格
+const IDX_COLOR: Record<string, string> = {
+  '399006': '#f59e0b',   // 创业板指
+  '000985': '#8b5cf6',   // 万得全A
+};
+const idxColor = (c: string) => IDX_COLOR[c] ?? '#0ea5e9';
+
 type Range = 'all' | '1y' | '3m';
 
 const RANGE_LABEL: Record<Range, string> = { all: '全部', '1y': '近1年', '3m': '近3月' };
@@ -55,17 +63,73 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
   const [range, setRange] = useState<Range>('all');
   const { series, threshold, stats, asOf, coverage, pending } = flow;
 
-  // 图表只吃亿元，避免轴刻度出现 10 位数
+  // 对照指数：可选叠加，默认开创业板指（跟持仓直接对照）
+  const idxNames = flow.indices?.names ?? {};
+  const idxSeries = flow.indices?.series ?? [];
+  const idxCodes = Object.keys(idxNames);
+  const [idxShow, setIdxShow] = useState<Record<string, boolean>>({ '399006': true });
+  const shownIdx = idxCodes.filter((c) => idxShow[c]);
+
+  // 图表只吃亿元，避免轴刻度出现 10 位数。指数按**区间首个值**归一化到 100——
+  // 2354 点的创业板指和 ±8000 亿的累计曲线硬放一根轴上，必然有一个被压平。
+  // 归一化后右侧刻度就是"相对区间起点涨了多少"，这才是要和资金进出对照的量。
   const view = useMemo(() => {
     const cut = series.slice(-RANGE_DAYS[range]);
-    return cut.map((p) => ({
-      date: p.date,
-      net: +(p.net / 1e8).toFixed(2),
-      cum: +(p.cum / 1e8).toFixed(1),
-      cover: p.cover,
-    }));
-  }, [series, range]);
+    const dates = cut.map((p) => p.date);
+    const norm: Record<string, (number | null)[]> = {};
+    const raw: Record<string, (number | null)[]> = {};
+    for (const code of Object.keys(flow.indices?.names ?? {})) {
+      const vals: (number | null)[] = [];
+      let i = 0;
+      let carry: number | null = null;
+      for (const d of dates) {
+        // 指数每天都有，资金曲线只含有完整份额的日子，所以按日期前值填充
+        while (i < idxSeries.length && String(idxSeries[i].date) <= d) {
+          const v = idxSeries[i][code];
+          if (typeof v === 'number') carry = v;
+          i++;
+        }
+        vals.push(carry);
+      }
+      const base = vals.find((v) => v !== null) ?? null;
+      raw[code] = vals;
+      norm[code] = vals.map((v) => (v !== null && base ? +((v / base) * 100).toFixed(2) : null));
+    }
+    return cut.map((p, i) => {
+      const row: Record<string, any> = {
+        date: p.date,
+        net: +(p.net / 1e8).toFixed(2),
+        cum: +(p.cum / 1e8).toFixed(1),
+        cover: p.cover,
+      };
+      for (const code of Object.keys(norm)) {
+        row[`i_${code}`] = norm[code][i];
+        row[`x_${code}`] = raw[code][i];
+      }
+      return row;
+    });
+  }, [series, range, idxSeries, flow.indices]);
 
+  // 右轴范围：所有打开的指数归一化后的合并 min/max，留 12% 余量
+  const idxDomain = useMemo<[number, number]>(() => {
+    const vals = view
+      .flatMap((p) => shownIdx.map((c) => p[`i_${c}`]))
+      .filter((v): v is number => typeof v === 'number');
+    if (!vals.length) return [80, 120];
+    const lo = Math.min(...vals);
+    const hi = Math.max(...vals);
+    const pad = (hi - lo) * 0.12 || 3;
+    return [Math.floor(lo - pad), Math.ceil(hi + pad)];
+  }, [view, shownIdx.join(',')]);
+
+  // recharts 自动刻度的间隔会随 domain 抖动（出现过 64/114/164/257 这种
+  // 最后一段是 93 的不等距），手动固定「底 / 中 / 顶」三档更好读。
+  const idxTicks = useMemo(() => {
+    const [lo, hi] = idxDomain;
+    return [lo, Math.round((lo + hi) / 2), hi];
+  }, [idxDomain]);
+
+  // 打开的指数共用一个右轴：都从 100 起，同轴比较才公平
   // 轴宽：手机 310px、桌面 1200px，能塞下的日期标签差三倍。用 ResizeObserver
   // 量实际宽度再定抽稀步长——固定「每 3 个月一个」在近3月视图里只剩 1 个标签，
   // 在手机上又会糊成一片。
@@ -110,7 +174,7 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
   // 混在一行看容易把 30 亿当成 3000 亿。
   const tip = ({ active: on, payload }: { active?: boolean; payload?: any[] }) => {
     if (!on || !payload || !payload.length) return null;
-    const p = payload[0].payload as { date: string; net: number; cum: number; cover: number };
+    const p = payload[0].payload as Record<string, any>;
     const hit = Math.abs(p.net) >= thYi;
     const dir: FlowDir | null = !hit ? null : p.net > 0 ? 'buy' : 'sell';
     const d = dirLabel(dir);
@@ -134,6 +198,21 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
             {p.cum.toFixed(0)} 亿
           </span>
         </p>
+        {shownIdx.map((c) => {
+          const v = p[`x_${c}`];
+          const n = p[`i_${c}`];
+          if (typeof v !== 'number' || typeof n !== 'number') return null;
+          return (
+            <p key={c} className="tabular-nums" style={{ color: idxColor(c) }}>
+              {idxNames[c]}{' '}
+              <span className="font-bold">{v.toFixed(0)}</span>
+              <span className="ml-1 text-[9px] opacity-80">
+                ({n >= 100 ? '+' : ''}
+                {(n - 100).toFixed(1)}%)
+              </span>
+            </p>
+          );
+        })}
         <p className="text-slate-400">{p.cover} 只有份额变动</p>
       </div>
     );
@@ -252,9 +331,9 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
             {/* 累计：单独一条带子，只保留零轴、不做刻度。不填充面积——
                 cum 全为负时 baseValue=0 会把整块区域填成实心，反而看不出曲线。
                 这里也挂同一份 Tooltip：点曲线能看到当天的累计值和当日净申赎。 */}
-            <div className="h-[78px] mt-0.5" ref={wrapRef}>
+            <div className="h-[118px] mt-0.5" ref={wrapRef}>
               <ResponsiveContainer width="100%" height="100%">
-                <ComposedChart data={view} margin={{ top: 4, right: 4, bottom: 0, left: 0 }}>
+                <ComposedChart data={view} margin={{ top: 4, right: 0, bottom: 0, left: 0 }}>
                   <XAxis
                     dataKey="date"
                     ticks={ticks}
@@ -264,20 +343,45 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
                     tickLine={false}
                     interval="preserveStartEnd"
                   />
+                  {/* 没叠指数时这根轴保持隐形（纯看形状）；一旦叠了指数就必须
+                      给出刻度——左轴 auto 会把近3月 ±200 亿的波动拉满整个高度，
+                      和右轴的 61~108 并排看，会被误读成"资金和指数同幅度波动"。 */}
                   <YAxis
-                    tick={false}
+                    yAxisId="cum"
+                    tick={shownIdx.length ? { fontSize: 9, fill: '#3b82f6' } : false}
+                    tickFormatter={(v: number) =>
+                      Math.abs(v) >= 1000 ? `${(v / 1000).toFixed(1)}k` : `${Math.round(v)}`
+                    }
+                    tickCount={3}
                     axisLine={false}
                     tickLine={false}
-                    width={40}
+                    width={shownIdx.length ? 44 : 40}
                     domain={['dataMin', 'dataMax']}
                   />
+                  {/* 右轴只在有指数时出现：刻度是归一化后的相对值，
+                      100 = 区间起点，120 = 涨了 20% */}
+                  {shownIdx.length > 0 && (
+                    <YAxis
+                      yAxisId="idx"
+                      orientation="right"
+                      domain={idxDomain}
+                      ticks={idxTicks}
+                      tick={{ fontSize: 8, fill: '#94a3b8' }}
+                      tickFormatter={(v: number) => `${v}`}
+                      axisLine={false}
+                      tickLine={false}
+                      width={26}
+                      allowDecimals={false}
+                    />
+                  )}
                   <Tooltip
                     cursor={{ stroke: '#94a3b8', strokeDasharray: '3 3' }}
                     content={tip}
                     wrapperStyle={{ outline: 'none', zIndex: 20 }}
                   />
-                  <ReferenceLine y={0} stroke="#cbd5e1" strokeDasharray="3 3" />
+                  <ReferenceLine yAxisId="cum" y={0} stroke="#cbd5e1" strokeDasharray="3 3" />
                   <Line
+                    yAxisId="cum"
                     type="monotone"
                     dataKey="cum"
                     stroke="#3b82f6"
@@ -286,6 +390,21 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
                     activeDot={{ r: 3, fill: '#3b82f6' }}
                     isAnimationActive={false}
                   />
+                  {shownIdx.map((c) => (
+                    <Line
+                      key={c}
+                      yAxisId="idx"
+                      type="monotone"
+                      dataKey={`i_${c}`}
+                      stroke={idxColor(c)}
+                      strokeWidth={1.4}
+                      strokeOpacity={0.9}
+                      dot={false}
+                      connectNulls
+                      activeDot={{ r: 3, fill: idxColor(c) }}
+                      isAnimationActive={false}
+                    />
+                  ))}
                 </ComposedChart>
               </ResponsiveContainer>
             </div>
@@ -310,6 +429,30 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
             <span className="inline-block w-3 h-[2px] bg-blue-500" />
             累计净申赎（下方）
           </span>
+          {idxCodes.length > 0 && (
+            // 整组包起来，窄屏时一起换行，不至于把"创业板指"和"万得全A"拆到两行
+            <span className="flex items-center gap-1">
+              <span className="text-slate-400">叠加</span>
+              {idxCodes.map((c) => (
+                <button
+                  key={c}
+                  onClick={() => setIdxShow((m) => ({ ...m, [c]: !m[c] }))}
+                  className={`flex items-center gap-1 px-1.5 py-px rounded ring-1 transition-colors ${
+                    idxShow[c]
+                      ? 'bg-slate-50 ring-slate-200 text-slate-600'
+                      : 'ring-slate-100 text-slate-400 hover:ring-slate-200 hover:text-slate-500'
+                  }`}
+                  title={idxShow[c] ? `隐藏${idxNames[c]}` : `叠加${idxNames[c]}`}
+                >
+                  <span
+                    className="inline-block w-3 h-[2px] rounded"
+                    style={{ background: idxShow[c] ? idxColor(c) : '#dbe3ec' }}
+                  />
+                  {idxNames[c]}
+                </button>
+              ))}
+            </span>
+          )}
           <span className="flex items-center gap-1">
             <span className="inline-block w-3 border-t border-dashed border-red-500" />
             ±{thYi.toFixed(0)} 亿阈值
@@ -334,6 +477,8 @@ export default function NationalTeamFlowChart({ flow }: { flow: NationalTeamFlow
           {stats.activeRate != null ? `${(stats.activeRate * 100).toFixed(0)}%` : '—'}）。
           曲线只统计一级市场申赎，不含二级市场直接买入；2024-10 起纳入 4 只中证A500ETF，
           之前是 14 只，跨期比较时留意口径变化。
+          {idxCodes.length > 0 &&
+            ' 叠加指数按区间起点 = 100 归一化（右侧刻度），点下方图例可开关；万得全A 用中证全指（000985）代理，点位与万得口径略有差异。'}
         </p>
       </CardContent>
     </Card>

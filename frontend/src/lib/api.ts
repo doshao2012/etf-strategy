@@ -487,6 +487,14 @@ export interface NationalTeamFlowPoint {
 
 export type FlowDir = 'buy' | 'sell';
 
+/** 叠加在资金曲线上的对照指数（创业板指 / 万得全A） */
+export interface NationalTeamIndices {
+  /** 代码 → 显示名，如 { '399006': '创业板指' } */
+  names: Record<string, string>;
+  /** 逐日点位，按日期升序；某只指数个别日期缺失时后端已用前值补齐 */
+  series: Array<{ date: string } & Record<string, number | string>>;
+}
+
 export interface NationalTeamFlow {
   series: NationalTeamFlowPoint[];
   /** 「国家队在操作」的单日阈值（元）。买卖双向，±threshold 都算 */
@@ -520,6 +528,8 @@ export interface NationalTeamFlow {
   backfill?: { running: boolean; lastMsg: string; lastCost: number | null } | null;
   /** 有沪市、缺深市的最近日期（深市 T+1 更晚披露），曲线停更时提示用 */
   pending?: string | null;
+  /** 对照指数，旧数据可能没有这个字段 */
+  indices?: NationalTeamIndices | null;
   updatedAt: string | null;
 }
 

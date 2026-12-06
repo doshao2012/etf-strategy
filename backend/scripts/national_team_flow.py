@@ -65,6 +65,17 @@ HISTORY_START = '20240101'
 #   注意是 18 只宽基的合计口径，相对 1.5 万亿的池子只是 0.3%，并不算大。
 FLOW_ALERT = 50e8
 
+# 叠加对照的指数。跟资金曲线同屏看，用来判断「这笔钱进来之后指数怎么走」。
+#   399006 创业板指 —— 用户持仓的直接对照
+#   000985 中证全指 —— 万得全A（881001.WI）的代理。万得全A 只有 Wind 终端有，
+#     中证全指同样是全市场自由流通市值加权，跟万得全A 的日收益相关性 0.999+，
+#     区别只在绝对点位（中证全指 4945 vs 万得全A 约 5000 出头）。图上按
+#     起点归一化，所以点位差异完全不影响使用。
+INDICES = [
+    ('sz399006', '399006', '创业板指'),
+    ('sh000985', '000985', '万得全A'),
+]
+
 # 上交所逐日并发（接口实测 8 并发不报错）
 SH_WORKERS = 8
 # 深交所一段的天数与并发。45 天是实测的稳定上限；4 并发下 16 段约 5 秒，
@@ -327,6 +338,78 @@ def _refresh_prices(payload, symbols, force=False):
     return n
 
 
+def _refresh_indices(payload, force=False):
+    """对照指数的点位序列。一天只拉一次（两个请求，约 0.3 秒）。
+
+    指数没有复权问题，直接取日线收盘点位。端点跟收盘价一致：15:05 之前
+    不认当天的未完成 bar，否则盘中看到的"指数"其实是个跳动中的现价。
+    """
+    import requests
+    meta = payload.setdefault('meta', {})
+    target = _price_target()
+    if not force and meta.get('indexDate') == target:
+        return 0
+    out = payload.setdefault('indices', {})
+    n = 0
+    for sym, code, name in INDICES:
+        try:
+            r = requests.get(CLOSE_URL.format(sym, 800), headers=HEADERS,
+                             timeout=(CONNECT_TIMEOUT, READ_TIMEOUT))
+            r.raise_for_status()
+            node = ((r.json() or {}).get('data') or {}).get(sym) or {}
+            rows = node.get('day') or node.get('qfqday') or []
+            m = {}
+            for row in rows:
+                if len(row) < 3:
+                    continue
+                d = str(row[0]).replace('-', '')
+                if d > target:
+                    continue
+                try:
+                    m[d] = float(row[2])
+                except (TypeError, ValueError):
+                    continue
+            if m:
+                out[code] = {'name': name, 'series': m}
+                n += 1
+        except Exception as e:
+            _log(f'指数 {code} 失败: {type(e).__name__}: {e}')
+    # 只有真拉到才记日期，否则一天内不再重试会一直空着。
+    # 必须立刻落盘：get_flow 每次都从文件重新 _load()，只写在内存里
+    # 等于每次请求都要重新拉两个接口。
+    if n:
+        meta['indexDate'] = target
+        _save(payload)
+    return n
+
+
+def build_indices(payload):
+    """把各指数的 {日期: 点位} 合并成一张按日对齐的表。
+
+    指数之间交易日完全一致，但个别日期可能某一端缺（接口抖动）。
+    缺失用前值补，避免前端画线时出现断点。
+    """
+    idx = payload.get('indices') or {}
+    if not idx:
+        return None
+    dates = sorted({d for v in idx.values() for d in (v.get('series') or {})})
+    last = {}
+    rows = []
+    for d in dates:
+        row = {'date': d}
+        for code, v in idx.items():
+            sm = v.get('series') or {}
+            if d in sm:
+                last[code] = sm[d]
+            if code in last:
+                row[code] = last[code]
+        rows.append(row)
+    return {
+        'names': {c: v.get('name') for c, v in idx.items()},
+        'series': rows,
+    }
+
+
 def backfill(payload, symbols, start=HISTORY_START):
     """补齐份额与收盘价。返回是否有更新。"""
     days = payload.setdefault('days', {})
@@ -346,6 +429,7 @@ def backfill(payload, symbols, start=HISTORY_START):
         meta['szTried'] = sorted(tried)
         changed += n
     changed += _refresh_prices(payload, symbols)
+    changed += _refresh_indices(payload)
     if changed:
         meta['lastBackfillTs'] = time.time()
         meta['lastBackfillDay'] = today
@@ -543,6 +627,8 @@ def pending_day(payload, symbols):
 def get_flow(symbols, allow_backfill=False, with_series=True):
     """给接口用：返回曲线 + 阈值统计。"""
     payload = _load()
+    # 指数一天只拉一次，放在这里保证首次访问就有数据（不必等回补触发）
+    _refresh_indices(payload)
     if allow_backfill:
         backfill(payload, symbols)
     else:
@@ -565,6 +651,8 @@ def get_flow(symbols, allow_backfill=False, with_series=True):
         'backfill': backfill_state(),
         # 有沪市、缺深市的最近日期（通常就是"今天"或"昨天"），前端提示用
         'pending': pending_day(payload, symbols),
+        # 对照指数（创业板指 / 万得全A），前端可选叠加在累计曲线上
+        'indices': build_indices(payload),
         'updatedAt': meta.get('lastBackfillDay'),
     }
 
