@@ -69,6 +69,9 @@ DATA_DIR = os.environ.get('ETF_DATA_DIR') or os.path.join(
 # ============== 缓存 ==============
 CACHE_DIR = DATA_DIR
 CACHE_FILE = os.path.join(CACHE_DIR, 'national_team_cache.json')
+# 日线收盘价单独落盘：它一天只变一次，但分钟级缓存那份文件每次请求都会被
+# 重写（minute/base 变化频繁），放一起容易被覆盖；单独一个 40KB 小文件更稳。
+DAYCLOSE_FILE = os.path.join(CACHE_DIR, 'day_close_cache.json')
 MINUTE_TTL = 55            # 实时分时缓存秒数（盘中）
 # 历史基准按「日」缓存，不按小时。
 # 基准是「近 N 日的 30 分钟 bar 累计额」，一天只变一次（收盘后），盘中完全不变；
@@ -561,15 +564,27 @@ def fetch_day_amount(symbol, n=25):
 
 
 def _day_close_map(symbol):
-    """近 90 个交易日的收盘价 {YYYYMMDD: close}，用于把份额变动换算成金额。
+    """近 120 个交易日的收盘价 {YYYYMMDD: close}，用于把份额变动换算成金额。
 
-    只用腾讯一条日线请求，带按日缓存（收盘价一天只变一次），
-    18 只标的首日各花 ~60ms，之后全部命中缓存。
+    三级缓存，缺一不可：
+      1) _DAY_CLOSE_CACHE —— 同一次请求内多次取同一只（进程内存）；
+      2) DAYCLOSE_FILE    —— **跨请求**共享，一天一份。这条是重点：
+         线上走常驻 worker 池，每个请求都用 runpy 重新执行脚本，模块级全局
+         变量会被整个重建，纯内存缓存在这里等于没有。所以每次打开页面都
+         重新拉 18 条日线（约 2.3 秒），这正是"同一天重复打开还要转一会儿"的原因；
+      3) 网络（腾讯日线，前复权）。
     """
     today = bj_now().strftime('%Y%m%d')
     hit = _DAY_CLOSE_CACHE.get(symbol)
     if hit and hit.get('date') == today:
         return hit['map']
+
+    store = _day_close_store()
+    cached = (store.get('map') or {}).get(symbol)
+    if cached:
+        _DAY_CLOSE_CACHE[symbol] = {'date': today, 'map': cached}
+        return cached
+
     out = {}
     try:
         j = _get_json(TX_DAY.format(symbol, 120))
@@ -586,10 +601,76 @@ def _day_close_map(symbol):
         _log(f'{symbol} 日线收盘失败: {type(e).__name__}: {e}')
     if out:
         _DAY_CLOSE_CACHE[symbol] = {'date': today, 'map': out}
+        store.setdefault('map', {})[symbol] = out
+        store['dirty'] = True
     return out
 
 
 _DAY_CLOSE_CACHE = {}
+_DAY_CLOSE_STORE = None
+
+
+def _day_close_store():
+    """当天那份日线收盘价缓存（读一次，进程内留用）。
+
+    文件结构 {'date': 'YYYYMMDD', 'map': {symbol: {日期: 收盘价}}}。
+    日期不是今天就整份作废——收盘价按交易日变，隔天必须重拉。
+    """
+    global _DAY_CLOSE_STORE
+    today = bj_now().strftime('%Y%m%d')
+    if _DAY_CLOSE_STORE is not None and _DAY_CLOSE_STORE.get('date') == today:
+        return _DAY_CLOSE_STORE
+    try:
+        with open(DAYCLOSE_FILE, 'r', encoding='utf-8') as f:
+            j = json.load(f)
+        if j.get('date') == today and isinstance(j.get('map'), dict):
+            j['dirty'] = False
+            _DAY_CLOSE_STORE = j
+            return j
+    except Exception:
+        pass
+    _DAY_CLOSE_STORE = {'date': today, 'map': {}, 'dirty': False}
+    return _DAY_CLOSE_STORE
+
+
+def _day_close_save():
+    """把这次新拉到的写回。没新数据就不写，避免每次请求都碰磁盘。"""
+    store = _DAY_CLOSE_STORE
+    if not store or not store.get('dirty'):
+        return
+    try:
+        tmp = DAYCLOSE_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump({'date': store['date'], 'map': store['map']}, f,
+                      ensure_ascii=False, separators=(',', ':'))
+        os.replace(tmp, DAYCLOSE_FILE)
+        store['dirty'] = False
+    except Exception as e:
+        _log(f'日线缓存写入失败: {type(e).__name__}: {e}')
+
+
+def prefetch_day_closes(symbols):
+    """并发补齐缺失的日线收盘价，然后落盘。
+
+    腾讯日线单只约 130ms，串行 18 只就是 2.3 秒——这是整个接口最大的一块
+    固定开销，且 15:05 之后数据当天不再变，完全没必要每次请求都重拉。
+    首次（或跨天第一次）并发拉一遍，之后当天所有请求直接读文件。
+    """
+    store = _day_close_store()
+    have = store.get('map') or {}
+    miss = [s for s in symbols if not have.get(s)]
+    if not miss:
+        return 0
+    t0 = time.time()
+    try:
+        with _fut.ThreadPoolExecutor(max_workers=min(MAX_WORKERS, len(miss))) as ex:
+            list(ex.map(_day_close_map, miss))
+    except Exception as e:
+        _log(f'日线并发预取失败: {type(e).__name__}: {e}')
+    _day_close_save()
+    got = sum(1 for s in miss if (_day_close_store().get('map') or {}).get(s))
+    _log(f'日线收盘价预取 {got}/{len(miss)} 只，耗时 {time.time() - t0:.2f}s')
+    return got
 
 
 # ======================================================================
@@ -953,6 +1034,14 @@ def main():
         for symbol, row in ex.map(_work, symbols):
             rows_by_symbol[symbol] = row
 
+    # ---- 日线收盘价：份额换算金额要用，并发预取 + 当天落盘 ----
+    # 必须在份额段之前跑：compute_one 会逐只调 _day_close_map，那里再拉就是串行。
+    # 失败不影响主流程（只是金额缺失），所以整段兜住。
+    try:
+        prefetch_day_closes([s for s, _ in symbols])
+    except Exception as e:
+        _log(f'日线预取失败（降级）: {type(e).__name__}: {e}')
+
     # ---- 一级市场净申赎（份额口径，T 日盘后披露）----
     # 与量比完全独立的一条线：量比看二级市场成交，净申赎看一级市场真实申购赎回。
     # 份额数据由 etf_share_flow 负责抓取/累积/回补，这里的失败一律降级为 None，
@@ -1138,6 +1227,8 @@ def main():
 
     # 回写缓存（分时与基准分开过期）
     _cache_write({'minute': minute_cache, 'base': base_cache})
+    # 日线收盘价：预取已写过一次，这里的兜底是为「预取失败、后面单只补上了」的情况
+    _day_close_save()
     print(json.dumps(output, ensure_ascii=False))
 
 
