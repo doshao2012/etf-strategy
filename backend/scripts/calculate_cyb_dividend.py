@@ -25,6 +25,7 @@
 import sys
 import json
 import os
+import threading
 import time
 from datetime import datetime, timedelta, date
 
@@ -121,9 +122,13 @@ def _cache_load():
 
 
 def _cache_save(cache):
+    # 原子写：后台刷新线程和请求线程会同时写这份缓存，直接覆盖有可能让
+    # 另一个请求读到写了一半的 JSON（表现为整个页签突然没数据）。
     try:
-        with open(HISTORY_CACHE_FILE, 'w', encoding='utf-8') as f:
+        tmp = HISTORY_CACHE_FILE + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(cache, f, ensure_ascii=False)
+        os.replace(tmp, HISTORY_CACHE_FILE)
     except Exception as e:
         _log(f'缓存写入失败: {e}')
 
@@ -372,12 +377,50 @@ def _merge_cache(key, value):
     _cache_save(cache)
 
 
+# 后台刷新的节流。脚本在常驻 worker 里用 runpy 反复执行，模块级变量会被重建，
+# 所以「有没有正在刷新」这个状态只能写进落盘缓存（refreshAt 字段）。
+REFRESH_GUARD_SEC = 300
+_REFRESH_LOCK = threading.Lock()
+
+
+def _refresh_bg(key, fetcher):
+    """后台重拉一个过期的序列。失败只记日志，旧数据继续留着用。"""
+    try:
+        data = fetcher()
+        if not data:
+            raise RuntimeError('返回数据为空')
+        with _REFRESH_LOCK:
+            cache = _cache_load()
+            entry = cache.get(key) or {}
+            entry['fetchedAt'] = time.time()
+            entry['data'] = data
+            entry.pop('fail', None)
+            cache[key] = entry
+            _cache_save(cache)
+        _log(f'{key} 后台刷新完成（{len(data)} 条）')
+    except Exception as e:
+        _log(f'{key} 后台刷新失败（继续用旧数据）: {e}')
+        try:
+            with _REFRESH_LOCK:
+                cache = _cache_load()
+                entry = cache.get(key) or {}
+                entry['fail'] = {'at': time.time(), 'error': str(e)[:200]}
+                cache[key] = entry
+                _cache_save(cache)
+        except Exception:
+            pass
+
+
 def _cached_series(key, fetcher, ttl=CACHE_TTL, ttl_fail=1800):
-    """带缓存的序列获取：
-    - 成功 → 缓存 ttl（默认24h）
-    - 失败 → 缓存错误信息 ttl_fail（默认30min），期内直接快速失败，
-      不再每次请求都重试外网（否则源站不可达时每次都拖满超时）
-    - 有旧成功数据时永远优先返回旧数据（stale-ok）
+    """带缓存的序列获取（stale-while-revalidate）：
+
+    - 新鲜（< ttl）→ 直接返回；
+    - **过期但有旧数据 → 立刻返回旧数据，后台线程去刷新**。
+      原来这里是同步重拉，12h 到期那一次要串行走「国债 + 两个指数的 PE 历史」，
+      其中中证兜底带 3 次退避重试，实测能拖到 5 秒——页面看起来就是偶发卡住。
+      这些数据是日频的，晚几分钟更新没有任何影响，没必要让用户等。
+    - 从没成功过 → 同步拉（首次必须拿到数据）；
+    - 失败 → 缓存错误 ttl_fail，期内快速失败，不再每次请求都撞外网。
     """
     cache = _cache_load()
     entry = cache.get(key) or {}
@@ -386,9 +429,23 @@ def _cached_series(key, fetcher, ttl=CACHE_TTL, ttl_fail=1800):
         _log(f'{key} 命中缓存（{age/3600:.1f}h 前，{len(entry["data"])} 条）')
         return entry['data']
 
+    if entry.get('data'):
+        # 过期：先用旧的，顺手起一次后台刷新（5 分钟内只起一次，防止刷屏）
+        if time.time() - (entry.get('refreshAt') or 0) > REFRESH_GUARD_SEC:
+            with _REFRESH_LOCK:
+                entry['refreshAt'] = time.time()
+                cache[key] = entry
+                _cache_save(cache)
+            threading.Thread(target=_refresh_bg, args=(key, fetcher),
+                             name=f'cyb-refresh-{key}', daemon=True).start()
+            _log(f'{key} 已过期（{age/3600:.1f}h 前），先返回旧数据并后台刷新')
+        else:
+            _log(f'{key} 已过期（{age/3600:.1f}h 前），后台刷新进行中，先返回旧数据')
+        return entry['data']
+
     fail = entry.get('fail') or {}
     fail_age = time.time() - (fail.get('at') or 0)
-    if fail and fail_age < ttl_fail and not entry.get('data'):
+    if fail and fail_age < ttl_fail:
         raise RuntimeError(f'{fail.get("error", "上次失败")}（{fail_age/60:.0f} 分钟内不再重试）')
 
     try:
@@ -399,18 +456,13 @@ def _cached_series(key, fetcher, ttl=CACHE_TTL, ttl_fail=1800):
         raise RuntimeError('返回数据为空')
     except Exception as e:
         _log(f'{key} 拉取失败: {e}')
-        # 记录失败时间；若已有旧数据则旧数据继续可用（不受失败标记影响）
-        merged = dict(entry)
-        merged['fail'] = {'at': time.time(), 'error': str(e)[:200]}
-        if merged.get('data'):
-            _merge_cache(key, merged)
-            _log(f'{key} 使用过期缓存兜底（{age/3600:.0f}h 前）')
-            return merged['data']
-        else:
+        with _REFRESH_LOCK:
             cache2 = _cache_load()
-            cache2[key] = merged
+            entry2 = cache2.get(key) or {}
+            entry2['fail'] = {'at': time.time(), 'error': str(e)[:200]}
+            cache2[key] = entry2
             _cache_save(cache2)
-            raise
+        raise
 
 
 
