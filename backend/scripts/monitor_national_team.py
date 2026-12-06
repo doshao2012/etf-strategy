@@ -586,6 +586,12 @@ def _day_close_map(symbol):
         return cached
 
     out = {}
+    # 盘中腾讯会给一根「今天」的未完成 bar，收盘价字段其实是现价。
+    # 这份缓存会跨请求留一整天，若把它存进去，收盘后再看就还在用上午 10 点
+    # 的价格算金额。所以未收盘时直接不存今天——金额那边会自动回落到
+    # compute_one 的 price_today（实时现价），取到的反而是对的。
+    now = bj_now()
+    closed = now.hour * 60 + now.minute >= 15 * 60 + 5
     try:
         j = _get_json(TX_DAY.format(symbol, 120))
         node = (j.get('data') or {}).get(symbol) or {}
@@ -594,7 +600,10 @@ def _day_close_map(symbol):
             if len(row) < 3:
                 continue
             try:
-                out[str(row[0]).replace('-', '')] = float(row[2])   # [日期, 开, 收, ...]
+                d = str(row[0]).replace('-', '')
+                if d == today and not closed:
+                    continue
+                out[d] = float(row[2])   # [日期, 开, 收, ...]
             except (TypeError, ValueError):
                 continue
     except Exception as e:
