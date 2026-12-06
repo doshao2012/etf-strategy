@@ -1058,11 +1058,11 @@ export default function ETFRotationPage() {
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="rotation">趋势轮动</SelectItem>
-                  <SelectItem value="meanReversion">均值回归</SelectItem>
                   <SelectItem value="oversold">超跌策略</SelectItem>
-                  <SelectItem value="ma200Trend">美股MA200</SelectItem>
                   <SelectItem value="cybDividend">市场情绪</SelectItem>
                   <SelectItem value="nationalTeam">国家队监控</SelectItem>
+                  <SelectItem value="ma200Trend">美股MA200</SelectItem>
+                  <SelectItem value="meanReversion">均值回归</SelectItem>
                 </SelectContent>
               </Select>
 
