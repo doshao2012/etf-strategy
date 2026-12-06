@@ -676,7 +676,12 @@ def ensure_history(symbols, force_snapshot=False, allow_backfill=True):
         meta['snapshotAdded'] = added
         if added:
             _prune_fake_szse(days)
-            _save(payload)
+        # 时间戳必须**无条件**落盘，不能只在 added>0 时写。
+        # 只在有新增时写，最常见的「今天已经抓过、两边都没新数据」这一支就不会
+        # 更新 ts，下次请求仍判为过期 → 又重拉沪深快照（深市区间接口固定 ~1.2s）。
+        # 表现就是「同一天什么都没变，第二次打开还要转一会儿」。
+        # 写盘频率 = 快照频率 = 30 分钟一次 3.4MB，可以接受。
+        _save(payload)
 
     if not allow_backfill:
         # 只读模式下不改本地数据，但顺手看看历史够不够——不够就起个后台线程补，
