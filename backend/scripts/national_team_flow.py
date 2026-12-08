@@ -457,9 +457,49 @@ def backfill(payload, symbols, start=HISTORY_START):
 
 # ------------------------------------------------------------------ 后台回补
 
-def backfill_state():
+def backfill_state(payload=None):
+    """回补进度。除了本进程的内存状态，还要看落盘的 bgAt：
+
+    回补现在跑在独立子进程里（见 _maybe_background_backfill），进度写在文件里，
+    否则每次请求重新执行脚本后 _BF_STATE 归零，前端永远看不到「回补中」。
+    """
     with _BF_LOCK:
-        return dict(_BF_STATE)
+        st = dict(_BF_STATE)
+    if not st.get('running'):
+        try:
+            meta = (payload or _load()).get('meta') or {}
+            if time.time() - (meta.get('bgAt') or 0) < 20:
+                st['running'] = True
+                st['lastMsg'] = '回补中'
+        except Exception:
+            pass
+    return st
+
+
+def _spawn_backfill():
+    """起一个独立进程去补历史。
+
+    为什么不用本进程的线程：线上走常驻 worker 池，一次脚本执行的进程存活
+    时间并不可控（实测有大量 worker 存活 0.5 秒就被回收），后台线程经常
+    补到一半随进程消失，缺口就永远补不上——资金曲线停在两天前就是这么来的。
+    子进程脱离 worker 生命周期，2~3 秒跑完，成本可以忽略。
+    """
+    import subprocess
+    try:
+        # 日志必须写文件，不能继承 worker 的 stderr 管道：worker 被回收时
+        # 管道关闭，子进程再写就是 SIGPIPE，回补会中断在一个随机位置。
+        logf = open(os.path.join(DATA_DIR, 'flow_backfill.log'), 'a', encoding='utf-8')
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), '--bg-once'],
+            cwd=os.path.dirname(os.path.abspath(__file__)),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=logf, start_new_session=True,
+        )
+        logf.close()
+        return True
+    except Exception as e:
+        _log(f'子进程回补启动失败，回退线程: {type(e).__name__}: {e}')
+        return False
 
 
 def _maybe_background_backfill(symbols):
@@ -492,6 +532,9 @@ def _maybe_background_backfill(symbols):
         _BF_STATE['running'] = True
         _BF_STATE['lastTs'] = time.time()
         _BF_STATE['lastMsg'] = '回补中'
+
+    if _spawn_backfill():
+        return True
 
     def _run():
         t0 = time.time()
@@ -666,7 +709,7 @@ def get_flow(symbols, allow_backfill=False, with_series=True):
             'days': len(days),
             'symbols': len(symbols),
         },
-        'backfill': backfill_state(),
+        'backfill': backfill_state(payload),
         # 有沪市、缺深市的最近日期（通常就是"今天"或"昨天"），前端提示用
         'pending': pending_day(payload, symbols),
         # 对照指数（创业板指 / 万得全A），前端可选叠加在累计曲线上
@@ -695,6 +738,27 @@ def _watch_symbols():
 
 if __name__ == '__main__':
     syms = _watch_symbols()
+    if '--bg-once' in sys.argv:
+        # 独立回补进程（由 _spawn_backfill 拉起）。加文件锁：多个请求同时
+        # 触发时只会有一个真正去拉，其余立刻退出。
+        import fcntl
+        _lock = open(os.path.join(DATA_DIR, '.flow_backfill.lock'), 'w')
+        try:
+            fcntl.flock(_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, OSError):
+            sys.exit(0)
+        try:
+            p = _load()
+            # 先把「正在回补」写下去：前端据此显示提示并在几秒后静默刷新
+            p.setdefault('meta', {})['bgAt'] = time.time()
+            _save(p)
+            t0 = time.time()
+            n = backfill(p, syms)
+            _log(f'子进程回补完成：新增 {n} 天，耗时 {time.time() - t0:.1f}s')
+        except Exception as e:
+            _log(f'子进程回补失败: {type(e).__name__}: {e}')
+        sys.exit(0)
+
     if '--stats' in sys.argv or '--backfill' in sys.argv:
         t0 = time.time()
         p = _load()
