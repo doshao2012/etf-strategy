@@ -186,18 +186,37 @@ def _segments(start, end, span):
 # ------------------------------------------------------------------ 回补
 
 def _backfill_sh(days, meta, sh_codes, start, today):
-    """上交所逐日回补。返回新增天数。"""
+    """上交所逐日回补。返回新增天数。
+
+    判定「这天补过了」有三档，按日期远近区分，三档都必要：
+
+      · 代码全齐（== 当前池子沪市只数）      → 一定补过，标记；
+      · 最近 10 个工作日但不齐                → **每轮都重拉**。
+        原来有一处致命的行为：只要当天有任意一只沪市 ETF 就标记 tried。
+        如果那次请求只返回了一部分（接口抖动、并发里个别失败），剩余代码
+        就永久进不来——而缺了任何一只，build_series 都会把这天判为不完整、
+        整天不输出，曲线就停在更早的一天。近期的日期必须允许重试。
+      · 历史日期（10 个工作日以前）有任意一只 → 标记。
+        不能要求全齐：2024-10 才成立的中证A500ETF 在更早的日期本来就不存在，
+        按全量判断会让 700 多天永远补不上、每轮重拉。
+    """
     import etf_share_flow as sf
     tried = set(meta.get('shTried') or [])
+    recent = _shift(today, -14)      # 14 个自然日 ≈ 10 个工作日
     todo = []
     for d in _workdays(start, today):
+        cur = days.get(d) or {}
+        have = sum(1 for c in sh_codes if c in cur)
+        if have >= len(sh_codes):
+            tried.add(d)
+            continue
+        if d >= recent:
+            # 近期不齐就每轮重拉（今天/昨天本来就还没披露完，拉空是常态）
+            todo.append(d)
+            continue
         if d in tried:
             continue
-        cur = days.get(d) or {}
-        # 只要这天已有任意一只关注沪市 ETF，就认为补过了。
-        # 不用「全部代码都在」判断：2024-10 才成立的中证A500ETF 在更早的日期
-        # 本来就不存在，按全量判断会让这些日期永远补不上、每轮重拉 700 天。
-        if any(c in cur for c in sh_codes):
+        if have:
             tried.add(d)
             continue
         todo.append(d)
@@ -216,9 +235,8 @@ def _backfill_sh(days, meta, sh_codes, start, today):
                     row[c] = m[c]
             tried.add(d)
             added += 1
-        elif d < _shift(today, -5):
-            # 历史日期拿不到 = 非交易日或该日未披露，标记掉避免每轮重试。
-            # 最近 5 天不标记：T 日份额当天盘后才披露，标记早了会永久缺这一天。
+        elif d < _shift(today, -14):
+            # 早就该披露却拿不到 = 非交易日或该日未披露，标记掉避免每轮重试。
             tried.add(d)
     _log(f'上交所回补 {added}/{len(todo)} 天，耗时 {time.time() - t0:.1f}s')
     return added, tried
