@@ -36,6 +36,11 @@ export const metadata: Metadata = {
     '量化策略',
   ],
   generator: SITE_NAME,
+  appleWebApp: {
+    capable: true,
+    title: SITE_NAME,
+    statusBarStyle: 'default',
+  },
   openGraph: {
     title: SITE_NAME,
     description: SITE_DESC,
