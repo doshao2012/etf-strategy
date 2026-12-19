@@ -58,6 +58,11 @@ backend/csindex_pe_history.json
 # 国家队监控运行时缓存（55s 过期的分时快照，不入库）
 backend/national_team_cache.json
 
+# AI 轮动策略运行时缓存（全市场名单/前复权K线/历史回测，本地状态，不入库）
+backend/ai_rotation_universe_cache.json
+backend/ai_rotation_kline_cache.json
+backend/ai_rotation_backtest_cache.json
+
 # ETF 一级市场份额历史（每日抓取累积，属运行时状态，不入库）
 backend/share_history.json
 

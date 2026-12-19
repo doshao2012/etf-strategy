@@ -1,10 +1,11 @@
 'use client';
 
 import { useState, useEffect, useRef } from 'react';
-import { getETFStrategy, getOversoldStrategy, getMeanReversionStrategy, getMa200TrendStrategy, getCybDividendStrategy, getNationalTeam, getEtfConfigs, updateEtfConfig, createEtfConfig, deleteEtfConfig, type EtfConfig, type MeanReversionETF, type MeanReversionResponse, type Ma200TrendResponse, type CybDividendResponse, type NationalTeamResponse } from '@/lib/api';
+import { getETFStrategy, getOversoldStrategy, getMeanReversionStrategy, getMa200TrendStrategy, getCybDividendStrategy, getNationalTeam, getAiRotationStrategy, getEtfConfigs, updateEtfConfig, createEtfConfig, deleteEtfConfig, type EtfConfig, type MeanReversionETF, type MeanReversionResponse, type Ma200TrendResponse, type CybDividendResponse, type NationalTeamResponse, type AiRotationResponse } from '@/lib/api';
 import Ma200TrendCard from '@/components/ma200-trend-card';
 import CybDividendCard from '@/components/cyb-dividend-card';
 import NationalTeamCard from '@/components/national-team-card';
+import AiRotationCard, { type AiRotationVersionKey } from '@/components/ai-rotation-card';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
@@ -15,7 +16,7 @@ import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
 import { RefreshCw, Plus, Pencil, Trash2, Shield, ChevronDown, Layers } from 'lucide-react';
 
-type StrategyType = 'rotation' | 'oversold' | 'meanReversion' | 'ma200Trend' | 'cybDividend' | 'nationalTeam';
+type StrategyType = 'rotation' | 'aiRotation' | 'oversold' | 'meanReversion' | 'ma200Trend' | 'cybDividend' | 'nationalTeam';
 
 // 趋势轮动ETF数据
 interface DailySnapshot {
@@ -907,6 +908,8 @@ export default function ETFRotationPage() {
   const [ma200TrendData, setMa200TrendData] = useState<Ma200TrendResponse | null>(null);
   const [cybDividendData, setCybDividendData] = useState<CybDividendResponse | null>(null);
   const [nationalTeamData, setNationalTeamData] = useState<NationalTeamResponse | null>(null);
+  const [aiRotationData, setAiRotationData] = useState<AiRotationResponse | null>(null);
+  const [aiVersionKey, setAiVersionKey] = useState<AiRotationVersionKey>('conservative');
   const [configs, setConfigs] = useState<EtfConfig[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -957,6 +960,9 @@ export default function ETFRotationPage() {
       } else if (strategyAtRequest === 'nationalTeam') {
         const nt = await getNationalTeam();
         if (!isStale()) setNationalTeamData(nt as NationalTeamResponse);
+      } else if (strategyAtRequest === 'aiRotation') {
+        const aiRot = await getAiRotationStrategy();
+        if (!isStale()) setAiRotationData(aiRot as AiRotationResponse);
       } else {
         const cyb = await getCybDividendStrategy();
         if (!isStale()) setCybDividendData(cyb as CybDividendResponse);
@@ -1015,20 +1021,22 @@ export default function ETFRotationPage() {
   const isMa200TrendMode = currentStrategy === 'ma200Trend';
   const isCybDividendMode = currentStrategy === 'cybDividend';
   const isNationalTeamMode = currentStrategy === 'nationalTeam';
+  const isAiRotationMode = currentStrategy === 'aiRotation';
 
   // 数据就绪性：readyStrategy 必须与当前策略一致，否则视为未就绪。
   // 这样切回任何策略都不会复用到上一轮的旧对象（残留的根因）。
   const isReady = readyStrategy === currentStrategy;
 
   // 按策略绑定的数据视图：未就绪时一律为 null，渲染层拿不到旧数据。
-  const rotationView = isReady && !isMa200TrendMode && !isMeanReversionMode && !isOversoldMode && !isCybDividendMode && !isNationalTeamMode ? rotationData : null;
+  const rotationView = isReady && !isMa200TrendMode && !isMeanReversionMode && !isOversoldMode && !isCybDividendMode && !isNationalTeamMode && !isAiRotationMode ? rotationData : null;
   const oversoldView = isReady && isOversoldMode ? oversoldData : null;
   const meanReversionView = isReady && isMeanReversionMode ? meanReversionData : null;
   const ma200TrendView = isReady && isMa200TrendMode ? ma200TrendData : null;
   const cybDividendView = isReady && isCybDividendMode ? cybDividendData : null;
   const nationalTeamView = isReady && isNationalTeamMode ? nationalTeamData : null;
+  const aiRotationView = isReady && isAiRotationMode ? aiRotationData : null;
 
-  const currentData = nationalTeamView || cybDividendView || ma200TrendView || meanReversionView || oversoldView || rotationView;
+  const currentData = aiRotationView || nationalTeamView || cybDividendView || ma200TrendView || meanReversionView || oversoldView || rotationView;
 
   // 当前策略数据尚未就绪时，一律显示骨架屏（即使 loading 已为 false）
   const showSkeleton = loading || !isReady || !currentData;
@@ -1046,7 +1054,7 @@ export default function ETFRotationPage() {
               <div>
                 <h1 className="text-xl font-bold text-[#4338ca] leading-tight">策略金库</h1>
                 <p className="text-xs text-slate-400">
-                  {isNationalTeamMode ? '国家队监控' : isCybDividendMode ? '市场情绪' : isMa200TrendMode ? '美股MA200趋势' : isMeanReversionMode ? '均值回归' : isOversoldMode ? '超跌策略' : '趋势轮动'}
+                  {isAiRotationMode ? 'AI轮动' : isNationalTeamMode ? '国家队监控' : isCybDividendMode ? '市场情绪' : isMa200TrendMode ? '美股MA200趋势' : isMeanReversionMode ? '均值回归' : isOversoldMode ? '超跌策略' : '趋势轮动'}
                 </p>
               </div>
             </div>
@@ -1058,6 +1066,7 @@ export default function ETFRotationPage() {
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="rotation">趋势轮动</SelectItem>
+                  <SelectItem value="aiRotation">AI轮动</SelectItem>
                   <SelectItem value="oversold">超跌策略</SelectItem>
                   <SelectItem value="cybDividend">市场情绪</SelectItem>
                   <SelectItem value="nationalTeam">国家队监控</SelectItem>
@@ -1098,7 +1107,34 @@ export default function ETFRotationPage() {
             <Card className="mb-4 bg-white border border-slate-200 shadow-sm">
               <CardContent className="p-4">
                 <div className="flex items-center justify-between mb-3">
-                  {isMa200TrendMode ? (
+                  {isAiRotationMode ? (() => {
+                    const ar = aiRotationView?.data;
+                    const activeVer = ar?.versions.find((v) => v.key === aiVersionKey) || ar?.versions[0];
+                    const actColor =
+                      activeVer?.action.type === 'defend'
+                        ? 'text-emerald-600'
+                        : activeVer?.action.type === 'rebalance'
+                        ? 'text-amber-600'
+                        : 'text-blue-600';
+                    const recText =
+                      activeVer?.recommendedHoldings
+                        .map((h) => `${h.name}${h.weight < 99.5 ? ` ${h.weight.toFixed(0)}%` : ''}`)
+                        .join(' + ') || '空仓';
+                    return (
+                      <div className="flex items-center gap-2 flex-wrap min-w-0">
+                        <Shield className="w-4 h-4 sm:w-5 sm:h-5 text-indigo-600 shrink-0" />
+                        <span className="text-sm font-medium text-slate-700">
+                          {activeVer?.name || 'AI轮动'}
+                        </span>
+                        <span className={`text-sm font-bold ${actColor}`}>
+                          {activeVer?.action.label || '-'}
+                        </span>
+                        <span className="text-xs text-slate-500 truncate">
+                          → {recText}
+                        </span>
+                      </div>
+                    );
+                  })() : isMa200TrendMode ? (
                     <div className="flex items-center gap-2">
                       <Shield className="w-5 h-5 text-emerald-500" />
                       <span className="text-sm font-medium text-slate-700">
@@ -1232,7 +1268,91 @@ export default function ETFRotationPage() {
                   </span>
                 </div>
                 {/* 规则说明 */}
-                {isMa200TrendMode ? (
+                {isAiRotationMode ? (() => {
+                  const ar = aiRotationView?.data;
+                  const activeVer = ar?.versions.find((v) => v.key === aiVersionKey) || ar?.versions[0];
+                  const btnTheme: Record<AiRotationVersionKey, { active: string; dot: string }> = {
+                    conservative: { active: 'bg-blue-600 text-white shadow-xs', dot: 'bg-blue-500' },
+                    balanced: { active: 'bg-violet-600 text-white shadow-xs', dot: 'bg-violet-500' },
+                    aggressive: { active: 'bg-red-600 text-white shadow-xs', dot: 'bg-red-500' },
+                  };
+                  return (
+                    <div className="space-y-2.5">
+                      {/* 顶部三版本切换器（移动端单行 3 格，切换后上下全联动） */}
+                      <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-lg">
+                        {(ar?.versions || []).map((v) => {
+                          const isAct = v.key === (activeVer?.key || 'conservative');
+                          const bt = btnTheme[v.key];
+                          return (
+                            <button
+                              key={v.key}
+                              type="button"
+                              onClick={() => setAiVersionKey(v.key)}
+                              className={`relative rounded-md py-1.5 px-1.5 sm:px-2.5 text-center transition-all cursor-pointer ${
+                                isAct
+                                  ? bt.active
+                                  : 'bg-transparent text-slate-600 hover:bg-white/70'
+                              }`}
+                            >
+                              <div className="flex items-center justify-center gap-1">
+                                <span className="text-xs sm:text-sm font-bold leading-tight">
+                                  {v.name}
+                                </span>
+                                {v.action.changed && (
+                                  <span
+                                    className={`px-1 py-0.2 text-[9px] rounded font-semibold leading-tight ${
+                                      isAct
+                                        ? 'bg-white/20 text-white'
+                                        : v.action.type === 'defend'
+                                        ? 'bg-emerald-100 text-emerald-700'
+                                        : 'bg-amber-100 text-amber-700'
+                                    }`}
+                                  >
+                                    {v.action.type === 'defend' ? '防御' : '调仓'}
+                                  </span>
+                                )}
+                              </div>
+                              <p
+                                className={`text-[10px] mt-0.5 leading-tight truncate ${
+                                  isAct ? 'text-white/85' : 'text-slate-400'
+                                }`}
+                              >
+                                {v.badge}
+                              </p>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {/* 当前版本精简规则与参数胶囊（随切换联动） */}
+                      {activeVer && (
+                        <div className="bg-slate-50 rounded-lg p-2.5 text-xs text-slate-600 space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[11px] font-medium text-slate-700">
+                              {activeVer.params.enableBoardProxy ? '全市场行业40日选强' : '纯6只核心宽基'}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[11px] font-mono text-slate-700">
+                              R²≥{activeVer.params.r2Floor.toFixed(2)}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[11px] text-slate-700">
+                              {activeVer.params.volTarget ? `控波${(activeVer.params.volTarget * 100).toFixed(0)}%` : '不控波满仓'}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[11px] text-slate-700">
+                              {activeVer.params.enableDualGrowthSplit ? '双创各半仓' : '集中Top1'}
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 text-[11px] font-medium">
+                              14:20执行
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 leading-relaxed">
+                            {activeVer.tagline}
+                            {ar?.meta ? ` · ${ar.meta.marketStatus} (${ar.meta.quoteDate.slice(5)} ${ar.meta.quoteTime.slice(0, 5)})` : ''}
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })() : isMa200TrendMode ? (
                   <div className="bg-slate-50 rounded-lg p-3 text-xs text-slate-600 space-y-1">
                     <p className="font-medium text-slate-700 mb-1">操作规则：只看一个数 ratio = QQQ 价格 / QQQ 的 MA200</p>
                     <div className="grid grid-cols-3 gap-1.5">
@@ -1423,8 +1543,10 @@ export default function ETFRotationPage() {
 
             {/* ETF 列表 */}
             <div>
-              <h2 className="text-sm font-medium text-slate-500 mb-3">
-                {isMa200TrendMode
+              <h2 className="text-sm font-medium text-slate-500 mb-2.5">
+                {isAiRotationMode
+                  ? `${(aiRotationView?.data.versions.find((v) => v.key === aiVersionKey) || aiRotationView?.data.versions[0])?.name || 'AI轮动'} · 实时持仓与回测`
+                  : isMa200TrendMode
                   ? '美股 QQQ / TQQQ'
                   : isNationalTeamMode
                   ? '宽基 ETF 放量监控'
@@ -1437,7 +1559,18 @@ export default function ETFRotationPage() {
                   : `趋势排名 (${rotationView?.data?.etfs?.length ?? 0})`}
               </h2>
               
-              {isMa200TrendMode ? (
+              {isAiRotationMode ? (
+                aiRotationView?.data ? (
+                  <AiRotationCard
+                    data={aiRotationView.data}
+                    selectedKey={aiVersionKey}
+                  />
+                ) : (
+                  <Card className="p-8 text-center border-slate-200">
+                    <p className="text-slate-500">暂无数据</p>
+                  </Card>
+                )
+              ) : isMa200TrendMode ? (
                 ma200TrendView?.data ? (
                   <Ma200TrendCard data={ma200TrendView.data} />
                 ) : (

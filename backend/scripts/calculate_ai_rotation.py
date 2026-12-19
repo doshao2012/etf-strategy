@@ -1,0 +1,1498 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+AI轮动策略（三版本：稳健版 / 均衡版 / 激进版）
+================================================================================
+- 稳健版（宽基）：纯 6 宽基 v3 定稿（25日趋势 + R²≥0.20 + 15日防阴跌 + zscore防暴跌
+  + 28%控波 + 双创半仓分仓 + 十年国债/银华日利双阶防御）
+- 均衡版（行业控波）：双层 v5.1 全市场自动发现纯行业（40日选强、不二次降仓、纯Top-1、
+  保留第一层 R²≥0.20 与 28% 波动率控波）
+- 激进版（满血行业）：双层 v5.1 全市场自动发现纯行业（40日选强、不二次降仓、纯Top-1、
+  放宽 R²≥0.10、关闭波动率上限全仓进攻）
+
+数据口径：
+  1. 全市场 ETF 清单：新浪实时场内 ETF 榜单（按成交额降序，日缓存 + 内置全行业种子池兜底）
+  2. 历史前复权日线：腾讯 fqkline 分段拉取（2019-06 至今，落盘 DATA_DIR 持久卷，日常仅增量更新）
+  3. 盘中实时行情：腾讯批量接口 qt.gtimg.cn（每次请求实时拉取，不缓存信号）
+  4. 历史回测：截至上一交易日收盘，按日收盘前复权价近似 14:20 交易点，按天落盘缓存
+  5. 实时推荐：将此刻最新实时价作为今日交易点重算三版本目标仓位，与昨日确认持仓做 Diff 给出操作建议
+"""
+import json
+import math
+import os
+import re
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
+
+import numpy as np
+import pandas as pd
+import requests
+
+# ==================== 路径与持久化缓存配置 ====================
+DATA_DIR = os.environ.get("ETF_DATA_DIR") or os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+)
+UNIVERSE_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_universe_cache.json")
+KLINE_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_kline_cache.json")
+BACKTEST_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_backtest_cache.json")
+BT_SCHEMA = 3
+
+# ==================== 核心资产与锚点 ====================
+CORE_POOL = [
+    {"code": "159915", "market": "sz", "name": "创业板ETF"},
+    {"code": "588000", "market": "sh", "name": "科创50ETF"},
+    {"code": "588220", "market": "sh", "name": "科创100ETF"},
+    {"code": "518880", "market": "sh", "name": "黄金ETF"},
+    {"code": "513100", "market": "sh", "name": "纳指ETF"},
+    {"code": "511260", "market": "sh", "name": "十年国债ETF"},
+]
+CORE_CODES = [x["code"] for x in CORE_POOL]
+BOND_CODE = "511260"
+CASH_CODE = "511880"
+HS300_CODE = "510300"
+A_GROWTH_SET = {"159915", "588000", "588220"}
+
+EXTRA_ANCHORS = [
+    {"code": "511880", "market": "sh", "name": "银华日利"},
+    {"code": "510300", "market": "sh", "name": "沪深300ETF"},
+]
+
+# 内置高覆盖行业种子池（兼顾 2020-2026 历史连续性与新浪榜单临时不可用兜底；不硬绑定板块，仍由 120 日相关性动态归属）
+SEED_INDUSTRY_ETFS = [
+    # 科技 / 半导体 / AI / 通信 / 软件 / 机器人 / 卫星
+    ("515880", "sh", "通信ETF"),
+    ("515070", "sh", "人工智能ETF"),
+    ("159819", "sz", "人工智能ETF易方达"),
+    ("159363", "sz", "创业板人工智能ETF"),
+    ("512480", "sh", "半导体ETF"),
+    ("159995", "sz", "芯片ETF"),
+    ("588200", "sh", "科创芯片ETF"),
+    ("159516", "sz", "半导体设备ETF"),
+    ("588170", "sh", "科创半导体ETF"),
+    ("588790", "sh", "科创AIETF"),
+    ("588100", "sh", "科创信息ETF"),
+    ("515050", "sh", "5GETF"),
+    ("515000", "sh", "科技ETF"),
+    ("159732", "sz", "消费电子ETF"),
+    ("512720", "sh", "计算机ETF"),
+    ("159852", "sz", "软件ETF"),
+    ("516510", "sh", "云计算ETF"),
+    ("159851", "sz", "金融科技ETF"),
+    ("515400", "sh", "大数据ETF"),
+    ("562500", "sh", "机器人ETF"),
+    ("159530", "sz", "机器人ETF易方达"),
+    ("159667", "sz", "工业母机ETF"),
+    ("159206", "sz", "卫星ETF"),
+    ("159227", "sz", "航空航天ETF"),
+    ("512660", "sh", "军工ETF"),
+    ("512710", "sh", "军工龙头ETF"),
+    ("159869", "sz", "游戏ETF"),
+    ("512980", "sh", "传媒ETF"),
+    # 新能源 / 电池 / 光伏 / 电网
+    ("515030", "sh", "新能源车ETF"),
+    ("159755", "sz", "电池ETF"),
+    ("159566", "sz", "储能电池ETF"),
+    ("515790", "sh", "光伏ETF"),
+    ("516160", "sh", "新能源ETF"),
+    ("159326", "sz", "电网设备ETF"),
+    ("159387", "sz", "创业板新能源ETF"),
+    ("516110", "sh", "汽车ETF"),
+    ("515250", "sh", "智能汽车ETF"),
+    ("516150", "sh", "稀土ETF"),
+    # 医药 / 医疗 / 创新药
+    ("512170", "sh", "医疗ETF"),
+    ("512010", "sh", "医药ETF"),
+    ("512290", "sh", "生物医药ETF"),
+    ("159992", "sz", "创新药ETF"),
+    ("588860", "sh", "科创医药ETF"),
+    ("589720", "sh", "科创新药ETF"),
+    # 周期 / 金融 / 消费（用于反后视镜客观竞争，由 beat_hs300 + 相关性动态过滤）
+    ("512880", "sh", "证券ETF"),
+    ("512000", "sh", "券商ETF"),
+    ("512400", "sh", "有色ETF"),
+    ("562800", "sh", "稀有金属ETF"),
+    ("512690", "sh", "酒ETF"),
+    ("159928", "sz", "消费ETF"),
+    ("512200", "sh", "地产ETF"),
+    ("516020", "sh", "化工ETF"),
+]
+
+# ==================== v5.1 客观过滤规则（与聚宽实机日志校验一致） ====================
+NON_A_EQUITY_KEYWORDS = (
+    "债", "货币", "添益", "日利", "快线", "理财", "现金", "短融", "政金", "国开",
+    "城投", "存单", "保证金", "黄金", "上海金", "白银", "豆粕", "原油", "商品",
+    "能源化工", "有色期货", "纳指", "纳斯达克", "标普", "道琼斯", "美国", "美股",
+    "中美", "中韩", "韩国", "日经", "日本", "德国", "法国", "欧洲", "英国", "沙特",
+    "印度", "越南", "巴西", "东南亚", "亚太", "全球", "跨境", "海外", "港", "恒生",
+    "恒指", "恒科", "HK", "H股", "中概", "教育",
+)
+
+BROAD_STYLE_KEYWORDS = (
+    "500", "1000", "2000", "300", "上证50", "上证180", "上证指数", "上证综指",
+    "深证100", "深证50", "深证成指", "深100", "中小100", "中证A50", "中证A100",
+    "中证800", "MSCI", "双创", "科创创业ETF", "科创创业50", "科创50", "科创板",
+    "科创100", "科创200", "科创综", "科综", "上证科创", "科创ETF", "科创指",
+    "科创增强", "创业板50", "创50", "创业板ETF", "创业板成长", "创业板价值",
+    "创业板200", "创业200", "成长ETF", "价值ETF", "红利", "低波", "央企", "国企", "ESG",
+)
+
+# ==================== 三个策略版本精确参数定义（稳健排第一） ====================
+VERSIONS = [
+    {
+        "key": "conservative",
+        "name": "稳健版",
+        "subtitle": "纯宽基底仓 · 控波分仓",
+        "badge": "宽基",
+        "tagline": "纯6只核心宽基轮动，28%控波 + 双创半仓减震，追求极低回撤与低换手",
+        "enable_board_proxy": False,
+        "proxy_lookback": 40,
+        "re_cap_exec_vol": False,
+        "enable_dual_growth_split": True,
+        "r2_floor": 0.20,
+        "vol_target": 0.28,
+        "params_doc": [
+            {"label": "执行标的", "value": "纯6宽基", "meaning": "仅在创业板/科创50/科创100/黄金/纳指/十年国债内轮动，不做行业映射"},
+            {"label": "趋势底线 R²", "value": "≥ 0.20", "meaning": "过滤无序震荡杂波，要求 25 日对数趋势平滑度达标"},
+            {"label": "目标波动上限", "value": "28%", "meaning": "超过 28% 年化波动自动缩仓，余钱流入十年国债/银华日利"},
+            {"label": "双创分仓", "value": "开启", "meaning": "双创霸榜前二时各拿半仓独立控波，分散单一板块急跌冲击"},
+            {"label": "防暴跌/防阴跌", "value": "zscore + 15日>0", "meaning": "近3日跌幅超 2.2×日波(3%~5%) 剔除，且要求 15 日斜率>0"},
+        ],
+    },
+    {
+        "key": "balanced",
+        "name": "均衡版",
+        "subtitle": "全市场行业 · 控波精选",
+        "badge": "行业控波",
+        "tagline": "宽基雷达控波（R²≥0.20 / 28%控波）+ 双创命中时 40 日全市场自动切最强纯行业龙头",
+        "enable_board_proxy": True,
+        "proxy_lookback": 40,
+        "re_cap_exec_vol": False,
+        "enable_dual_growth_split": False,
+        "r2_floor": 0.20,
+        "vol_target": 0.28,
+        "params_doc": [
+            {"label": "执行标的", "value": "全市场行业 (40日)", "meaning": "双创触发时按 120 日相关性≥0.55 自动发现该板块纯行业，40 日动量选 Top-1"},
+            {"label": "趋势底线 R²", "value": "≥ 0.20", "meaning": "保留严格趋势平滑度门槛，过滤宽基震荡期假信号"},
+            {"label": "目标波动上限", "value": "28% (不二次降仓)", "meaning": "第一层宽基按 28% 控波，换入行业后沿用宽基仓位吃行业弹性"},
+            {"label": "持仓集中度", "value": "纯 Top-1", "meaning": "关闭双创分仓，集中火力押注当下最强单一主线"},
+            {"label": "防御水库", "value": "十年国债 / 银华日利", "meaning": "控波余钱及空仓期自动切入站上 MA20 的国债或货基"},
+        ],
+    },
+    {
+        "key": "aggressive",
+        "name": "激进版",
+        "subtitle": "全市场行业 · 满血进攻",
+        "badge": "满血行业",
+        "tagline": "放宽 R²≥0.10 更早捕捉 V 型启动，关闭波动率上限 100% 满仓单押全市场最强行业龙头",
+        "enable_board_proxy": True,
+        "proxy_lookback": 40,
+        "re_cap_exec_vol": False,
+        "enable_dual_growth_split": False,
+        "r2_floor": 0.10,
+        "vol_target": None,
+        "params_doc": [
+            {"label": "执行标的", "value": "全市场行业 (40日)", "meaning": "双创触发时自动从全市场发现该板块纯行业，40 日风险调整动量选 Top-1"},
+            {"label": "趋势底线 R²", "value": "≥ 0.10", "meaning": "大幅放宽拟合度要求，更早切入产业反转与 V 型主升启动"},
+            {"label": "目标波动上限", "value": "不限 (满仓)", "meaning": "关闭 28% 控波上限，只要信号合格直接 100% 满仓吃满主升浪"},
+            {"label": "持仓集中度", "value": "纯 Top-1", "meaning": "关闭双创分仓，单押排名第一的强势主线行业"},
+            {"label": "短线防雷", "value": "zscore + 15日>0", "meaning": "仍保留宽基 15 日防阴跌、单日防暴跌及行业近 3 日 <-5% 熔断"},
+        ],
+    },
+]
+
+# 共享算法常数
+LOOKBACK_DAYS = 25
+SHORT_LOOKBACK = 15
+VOL_POWER = 0.50
+MIN_SCORE_THRESHOLD = 0.0
+MAX_SCORE_THRESHOLD = 5.0
+LOSS_ZSCORE_K = 2.2
+LOSS_ZSCORE_FLOOR = 0.030
+LOSS_ZSCORE_CAP = 0.050
+REBAL_TOL = 0.10
+PROXY_LOSS_1D = 0.95
+AUTO_CORR_WINDOW = 120
+AUTO_CORR_MIN_PERIODS = 60
+AUTO_CORR_FLOOR = 0.55
+AUTO_BROAD_CLONE_CORR = 0.985
+AUTO_TWIN_CORR = 0.93
+AUTO_MIN_DAILY_MONEY_WAN = 5000.0  # 5000万元（单位：万元）
+PROXY_MIN_DAILY_MONEY_WAN = 3000.0  # 3000万元
+BACKTEST_START_DATE = "2020-01-02"
+
+
+def _log(msg):
+    print(f"[AI轮动] {msg}", file=sys.stderr, flush=True)
+
+
+def _atomic_write_json(path, obj):
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception as e:
+        _log(f"写缓存失败 {os.path.basename(path)}: {e}")
+
+
+def _read_json(path):
+    try:
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+    except Exception as e:
+        _log(f"读缓存失败 {os.path.basename(path)}: {e}")
+    return {}
+
+
+def _is_excluded_industry(code, name):
+    """客观判断一只 ETF 是否应被排除出 A 股纯行业候选池（不挑行业，只去跨境/非股/大盘宽基）。"""
+    if code in (BOND_CODE, CASH_CODE, HS300_CODE) or code in CORE_CODES:
+        return True
+    if not (code.startswith("51") or code.startswith("56") or code.startswith("58") or code.startswith("159")):
+        return True
+    if code.startswith("513"):
+        return True
+    for kw in NON_A_EQUITY_KEYWORDS:
+        if kw in name:
+            return True
+    for kw in BROAD_STYLE_KEYWORDS:
+        if kw in name:
+            return True
+    return False
+
+
+# ==================== 1. 全市场 ETF 列表发现（新浪榜单 + 种子池融合） ====================
+
+def fetch_sina_etf_universe(max_pages=5, page_size=80, max_industry=85):
+    """从新浪场内 ETF 实时榜单按成交额降序获取高流动性 A 股纯行业 ETF，按天缓存。"""
+    today = datetime.now().strftime("%Y-%m-%d")
+    cached = _read_json(UNIVERSE_CACHE_FILE)
+    if cached.get("date") == today and isinstance(cached.get("items"), list) and len(cached["items"]) >= 30:
+        return cached["items"], cached.get("source", "新浪全市场榜单(缓存)")
+
+    found = {}
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn"}
+    sina_ok = False
+    for page in range(1, max_pages + 1):
+        try:
+            url = (
+                "http://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+                f"Market_Center.getHQNodeDataSimple?page={page}&num={page_size}&sort=amount&asc=0&node=etf_hq_fund"
+            )
+            r = requests.get(url, headers=headers, timeout=6)
+            if r.status_code != 200:
+                break
+            rows = r.json()
+            if not isinstance(rows, list) or not rows:
+                break
+            sina_ok = True
+            for it in rows:
+                sym = str(it.get("symbol") or "")
+                code = str(it.get("code") or sym[2:])
+                market = sym[:2] if len(sym) >= 8 else ("sz" if code.startswith("15") else "sh")
+                name = str(it.get("name") or code).strip()
+                amt = float(it.get("amount") or 0.0)
+                if _is_excluded_industry(code, name):
+                    continue
+                if amt < 2.0e7 and len(found) >= 50:
+                    continue
+                if code not in found or amt > found[code]["amount"]:
+                    found[code] = {"code": code, "market": market, "name": name, "amount": amt}
+        except Exception as e:
+            _log(f"新浪 ETF 榜单第 {page} 页失败: {e}")
+            break
+
+    # 取成交额排前 max_industry 只实时活跃行业 ETF
+    ranked = sorted(found.values(), key=lambda x: -x["amount"])[:max_industry]
+    merged = {x["code"]: {"code": x["code"], "market": x["market"], "name": x["name"]} for x in ranked}
+
+    # 合并内置全行业种子池（补全早年历史连续性 & 兜底）
+    for code, market, name in SEED_INDUSTRY_ETFS:
+        if code not in merged:
+            merged[code] = {"code": code, "market": market, "name": name}
+
+    items = list(merged.values())
+    source = f"新浪全市场榜单({len(ranked)}只活跃)+种子池" if sina_ok else "内置高覆盖行业池(新浪暂不可用)"
+    if sina_ok:
+        _atomic_write_json(UNIVERSE_CACHE_FILE, {"date": today, "source": source, "items": items})
+    elif cached.get("items"):
+        return cached["items"], f"新浪全市场榜单({cached.get('date')}缓存)"
+    return items, source
+
+
+# ==================== 2. 腾讯前复权日线持久化缓存（冷启动分段拉齐 2019-06~今，日常增量） ====================
+
+def _tencent_fetch_slice(symbol, start_str=None, end_str=None, count=640, timeout=8):
+    if start_str and end_str:
+        param = f"{symbol},day,{start_str},{end_str},{count},qfq"
+    else:
+        param = f"{symbol},day,,,{count},qfq"
+    url = f"http://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get?param={param}"
+    r = requests.get(url, timeout=timeout)
+    if r.status_code != 200:
+        return []
+    node = (r.json().get("data") or {}).get(symbol) or {}
+    klines = node.get("qfqday") or node.get("day") or []
+    out = []
+    for k in klines:
+        if len(k) < 6:
+            continue
+        try:
+            c = float(k[2])
+            v = float(k[5])
+            if c > 0:
+                out.append([str(k[0]), round(c, 5), round(v, 2)])  # [day, close, volume_lots]
+        except Exception:
+            continue
+    return out
+
+
+def _fetch_full_history(symbol, start_year=2019):
+    """按 2.2 年一段分页拉取自 start_year-06-01 至今的完整前复权日线。"""
+    now = datetime.now()
+    slices = []
+    cur = datetime(start_year, 6, 1)
+    while cur <= now:
+        nxt = min(now + timedelta(days=2), cur + timedelta(days=820))
+        slices.append((cur.strftime("%Y-%m-%d"), nxt.strftime("%Y-%m-%d")))
+        if nxt >= now:
+            break
+        cur = nxt - timedelta(days=25)
+
+    by_day = {}
+    for s0, s1 in slices:
+        try:
+            rows = _tencent_fetch_slice(symbol, s0, s1, count=640, timeout=8)
+            for row in rows:
+                by_day[row[0]] = row
+        except Exception:
+            continue
+    return [by_day[d] for d in sorted(by_day.keys())]
+
+
+def _update_one_kline(symbol, old_entry, today_str):
+    """单只 ETF 历史日线增量更新（若遇到分红除权导致前复权价整体偏移则自动重拉全量）。"""
+    old_rows = (old_entry or {}).get("rows") or []
+    old_date = (old_entry or {}).get("date") or ""
+    if old_date == today_str and len(old_rows) >= 40:
+        return symbol, old_entry, False
+
+    if len(old_rows) >= 120:
+        # 增量拉最近 30 天，检查重叠日是否有除权偏移
+        try:
+            recent = _tencent_fetch_slice(symbol, count=30, timeout=6)
+            if recent:
+                old_map = {r[0]: r for r in old_rows}
+                need_full = False
+                for r in recent[:15]:
+                    if r[0] in old_map:
+                        prev_c = old_map[r[0]][1]
+                        if prev_c > 0 and abs(r[1] / prev_c - 1.0) > 0.003:
+                            need_full = True
+                            break
+                if not need_full:
+                    for r in recent:
+                        old_map[r[0]] = r
+                    merged = [old_map[d] for d in sorted(old_map.keys())]
+                    return symbol, {"date": today_str, "rows": merged}, True
+        except Exception:
+            if old_rows:
+                return symbol, old_entry, False
+
+    # 冷启动或除权偏移 -> 全量分段拉取
+    try:
+        full_rows = _fetch_full_history(symbol, start_year=2019)
+        if full_rows:
+            return symbol, {"date": today_str, "rows": full_rows}, True
+    except Exception:
+        pass
+    return symbol, old_entry, False
+
+
+def sync_all_klines(etf_metas):
+    """并行同步全部核心 + 行业 ETF 的历史前复权日线（持久化落盘，单日仅同步一次）。"""
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    cache = _read_json(KLINE_CACHE_FILE)
+    if not isinstance(cache, dict):
+        cache = {}
+
+    todo = []
+    for meta in etf_metas:
+        sym = f"{meta['market']}{meta['code']}"
+        entry = cache.get(sym)
+        if not entry or entry.get("date") != today_str or len(entry.get("rows") or []) < 40:
+            todo.append((sym, entry))
+
+    changed = False
+    if todo:
+        _log(f"同步 {len(todo)}/{len(etf_metas)} 只 ETF 历史前复权日线...")
+        with ThreadPoolExecutor(max_workers=16) as ex:
+            futs = [ex.submit(_update_one_kline, sym, ent, today_str) for sym, ent in todo]
+            for fut in as_completed(futs):
+                try:
+                    sym, new_ent, did = fut.result()
+                    if did and new_ent:
+                        cache[sym] = new_ent
+                        changed = True
+                except Exception:
+                    continue
+        if changed:
+            _atomic_write_json(KLINE_CACHE_FILE, cache)
+    return cache
+
+
+# ==================== 3. 腾讯批量实时行情 ====================
+
+def fetch_realtime_batch(etf_metas):
+    """批量拉取实时行情（每批 50 只，单次往返 ~80ms）。"""
+    out = {}
+    syms = [f"{m['market']}{m['code']}" for m in etf_metas]
+    for i in range(0, len(syms), 50):
+        batch = syms[i: i + 50]
+        if not batch:
+            continue
+        try:
+            url = f"https://qt.gtimg.cn/q={','.join(batch)}"
+            r = requests.get(url, timeout=6)
+            if r.status_code != 200:
+                continue
+            for sym, data_str in re.findall(r'v_(\w+)="([^"]*)"', r.text):
+                if not data_str:
+                    continue
+                fields = data_str.split("~")
+                try:
+                    cur = float(fields[3]) if len(fields) > 3 and fields[3] else 0.0
+                    pre = float(fields[4]) if len(fields) > 4 and fields[4] else 0.0
+                    vol_lots = float(fields[6]) if len(fields) > 6 and fields[6] else 0.0
+                    chg_pct = float(fields[32]) if len(fields) > 32 and fields[32] else (
+                        (cur / pre - 1.0) * 100.0 if cur > 0 and pre > 0 else 0.0
+                    )
+                    t_str = fields[30] if len(fields) > 30 else ""
+                    t_date = f"{t_str[:4]}-{t_str[4:6]}-{t_str[6:8]}" if len(t_str) >= 8 else ""
+                    t_hms = f"{t_str[8:10]}:{t_str[10:12]}:{t_str[12:14]}" if len(t_str) >= 14 else ""
+                    if cur > 0:
+                        out[sym[2:]] = {
+                            "price": cur,
+                            "pre_close": pre,
+                            "change_pct": round(chg_pct, 2),
+                            "volume_lots": vol_lots,
+                            "trade_date": t_date,
+                            "trade_time": t_hms,
+                        }
+                except Exception:
+                    continue
+        except Exception as e:
+            _log(f"腾讯实时行情批次 {i} 失败: {e}")
+    return out
+
+
+# ==================== 4. 核心数学指标（与聚宽 v3 / v5.1 完全一致） ====================
+
+def calc_weighted_reg(price_arr):
+    """线性权重 (1->2) 对数回归，返回 (ann_ret, r_squared)."""
+    y = np.log(price_arr)
+    x = np.arange(len(y), dtype=float)
+    w = np.linspace(1.0, 2.0, len(y))
+    slope, intercept = np.polyfit(x, y, 1, w=w)
+    ann = math.exp(min(slope * 250.0, 10.0)) - 1.0
+    y_hat = slope * x + intercept
+    y_bar = np.average(y, weights=w)
+    ss_res = float(np.sum(w * (y - y_hat) ** 2))
+    ss_tot = float(np.sum(w * (y - y_bar) ** 2))
+    r2 = max(0.0, 1.0 - ss_res / ss_tot) if ss_tot > 1e-12 else 0.0
+    return float(ann), float(r2)
+
+
+def precompute_features(close_df, money_wan_df):
+    """向量化预计算回测与实盘所需的滚动动量、波动率、防暴跌、MA20 等指标。"""
+    n_days = len(close_df)
+    feats = {}
+
+    def rolling_wreg(arr, lb):
+        w = np.linspace(1.0, 2.0, lb + 1)
+        w2 = w ** 2  # np.polyfit 内部最小化 sum((w*res)^2) = sum(w^2 * res^2)
+        x = np.arange(lb + 1, dtype=float)
+        sw2 = float(np.sum(w2))
+        x_bar = float(np.sum(w2 * x) / sw2)
+        xd = x - x_bar
+        sxx = float(np.sum(w2 * xd * xd))
+        ann_out = np.full(n_days, np.nan)
+        r2_out = np.full(n_days, np.nan)
+        valid = arr > 0
+        log_a = np.where(valid, np.log(np.where(valid, arr, 1.0)), np.nan)
+        for i in range(lb, n_days):
+            win = log_a[i - lb: i + 1]
+            if np.isnan(win).any():
+                continue
+            y_bar_w2 = float(np.sum(w2 * win) / sw2)
+            slope = float(np.sum(w2 * xd * (win - y_bar_w2)) / sxx)
+            intercept = y_bar_w2 - slope * x_bar
+            ann_out[i] = math.exp(min(slope * 250.0, 10.0)) - 1.0
+            y_hat = slope * x + intercept
+            y_bar_w = float(np.average(win, weights=w))
+            ss_res = float(np.sum(w * (win - y_hat) ** 2))
+            ss_tot = float(np.sum(w * (win - y_bar_w) ** 2))
+            r2_out[i] = max(0.0, 1.0 - ss_res / ss_tot) if ss_tot > 1e-12 else 0.0
+        return ann_out, r2_out
+
+    for code in close_df.columns:
+        arr = close_df[code].values.astype(float)
+        m_arr = money_wan_df[code].values.astype(float) if code in money_wan_df.columns else np.full(n_days, np.nan)
+        valid = arr > 0
+        log_p = np.where(valid, np.log(np.where(valid, arr, 1.0)), np.nan)
+        dlog = pd.Series(np.diff(log_p, prepend=np.nan))
+
+        vol20 = np.maximum(dlog.rolling(20).std(ddof=0).values * math.sqrt(250.0), 0.05)
+        vol10 = np.maximum(dlog.rolling(10).std(ddof=0).values * math.sqrt(250.0), 0.05)
+        vol40 = np.maximum(dlog.rolling(40, min_periods=20).std(ddof=1).values * math.sqrt(250.0), 0.05)
+
+        ratios = np.full(n_days, np.nan)
+        ratios[1:] = np.where(arr[:-1] > 0, arr[1:] / arr[:-1], np.nan)
+        min_d3 = pd.Series(ratios).rolling(3).min().values
+
+        ma20 = pd.Series(arr).rolling(20).mean().values
+        m5_wan = pd.Series(m_arr).rolling(5, min_periods=1).mean().values
+        m20_wan = pd.Series(m_arr).rolling(20, min_periods=5).mean().values
+
+        ann15, _ = rolling_wreg(arr, SHORT_LOOKBACK)
+        ann25, r2_25 = rolling_wreg(arr, LOOKBACK_DAYS) if code in CORE_CODES else (None, None)
+
+        feats[code] = {
+            "arr": arr,
+            "vol20": vol20,
+            "vol10": vol10,
+            "vol40": vol40,
+            "min_d3": min_d3,
+            "ma20": ma20,
+            "m5_wan": m5_wan,
+            "m20_wan": m20_wan,
+            "ann15": ann15,
+            "ann25": ann25,
+            "r2_25": r2_25,
+        }
+    return feats
+
+
+def discover_dynamic_pools_at(rets_df, money_wan_df, idx, industry_codes, name_map):
+    """在历史或当日第 idx 行严格用截至 idx-1（若 idx>0）的前置窗口执行 v5.1 全市场血统发现。"""
+    end_pos = max(0, idx)  # 截至 idx-1（不含 idx 当天），零未来函数
+    start_pos = max(0, end_pos - AUTO_CORR_WINDOW)
+    win_r = rets_df.iloc[start_pos:end_pos]
+    win_m20 = money_wan_df.iloc[max(0, end_pos - 20):end_pos]
+
+    if len(win_r) < 35:
+        return (
+            {"159915": ["159915"], "588000": ["588000"], "588220": ["588220"]},
+            {},
+            {},
+        )
+
+    def valid_anchor(col):
+        if col not in win_r.columns:
+            return None
+        s = win_r[col].dropna()
+        if len(s) < AUTO_CORR_MIN_PERIODS - 5 or float(s.std()) <= 1e-8:
+            return None
+        return win_r[col]
+
+    s_cy = valid_anchor("159915")
+    s_kc50 = valid_anchor("588000")
+    s_kc100 = valid_anchor("588220")
+    s_hs300 = valid_anchor(HS300_CODE)
+
+    liquid = []
+    avg_m_map = {}
+    for code in industry_codes:
+        if code not in win_r.columns or code not in win_m20.columns:
+            continue
+        sc = win_r[code]
+        if int(sc.notna().sum()) < AUTO_CORR_MIN_PERIODS - 2:
+            continue
+        if int(sc.tail(15).isna().sum()) > 2:
+            continue
+        m20_s = win_m20[code].dropna()
+        if len(m20_s) == 0:
+            continue
+        m20 = float(m20_s.mean())
+        if np.isnan(m20) or m20 < AUTO_MIN_DAILY_MONEY_WAN:
+            continue
+        avg_m_map[code] = m20
+        liquid.append(code)
+
+    if not liquid:
+        return (
+            {"159915": ["159915"], "588000": ["588000"], "588220": ["588220"]},
+            {},
+            avg_m_map,
+        )
+
+    sub_r = win_r[liquid]
+    corr_cy = sub_r.corrwith(s_cy) if s_cy is not None else pd.Series([], dtype=float)
+    corr_kc50 = sub_r.corrwith(s_kc50) if s_kc50 is not None else pd.Series([], dtype=float)
+    corr_kc100 = sub_r.corrwith(s_kc100) if s_kc100 is not None else pd.Series([], dtype=float)
+    corr_hs300 = sub_r.corrwith(s_hs300) if s_hs300 is not None else pd.Series([], dtype=float)
+
+    if not corr_kc50.empty and not corr_kc100.empty:
+        corr_kc_any = pd.concat([corr_kc50, corr_kc100], axis=1).max(axis=1)
+    elif not corr_kc50.empty:
+        corr_kc_any = corr_kc50
+    else:
+        corr_kc_any = corr_kc100
+
+    corr_lookup = {}
+
+    def build_one(broad_code, s_target, c_target, c_other):
+        if s_target is None or c_target.empty:
+            return [broad_code]
+        qualified = []
+        for code in liquid:
+            rho_t = float(c_target.get(code, np.nan))
+            if np.isnan(rho_t) or rho_t < AUTO_CORR_FLOOR:
+                continue
+            # 宽基克隆过滤
+            is_clone = False
+            for c_anc in (corr_cy, corr_kc50, corr_kc100):
+                if not c_anc.empty:
+                    va = float(c_anc.get(code, np.nan))
+                    if not np.isnan(va) and va >= AUTO_BROAD_CLONE_CORR:
+                        is_clone = True
+                        break
+            if is_clone:
+                continue
+            # 必须比沪深300更贴近双创
+            if not corr_hs300.empty:
+                r300 = float(corr_hs300.get(code, np.nan))
+                if not np.isnan(r300) and rho_t <= r300:
+                    continue
+            # 严格归属
+            if c_other is not None and not c_other.empty:
+                ro = float(c_other.get(code, np.nan))
+                if not np.isnan(ro) and rho_t < ro:
+                    continue
+            qualified.append(code)
+            corr_lookup[(broad_code, code)] = round(rho_t, 3)
+
+        qualified.sort(key=lambda c: avg_m_map.get(c, 0.0), reverse=True)
+        selected = []
+        for code in qualified:
+            is_twin = False
+            for kept in selected:
+                rp = float(win_r[code].corr(win_r[kept]))
+                if not np.isnan(rp) and rp >= AUTO_TWIN_CORR:
+                    is_twin = True
+                    break
+            if not is_twin:
+                selected.append(code)
+                if len(selected) >= 40:
+                    break
+        if broad_code not in selected:
+            selected.append(broad_code)
+        return selected
+
+    cy_pool = build_one("159915", s_cy, corr_cy, corr_kc_any)
+    kc50_pool = build_one("588000", s_kc50, corr_kc50, corr_cy)
+    if s_kc100 is not None:
+        kc100_pool = build_one("588220", s_kc100, corr_kc100, corr_cy)
+    else:
+        kc100_pool = list(dict.fromkeys([c for c in kc50_pool if c != "588000"] + ["588220"]))
+
+    pool_map = {"159915": cy_pool, "588000": kc50_pool, "588220": kc100_pool}
+    return pool_map, corr_lookup, avg_m_map
+
+
+def pick_defensive_at(feats, idx):
+    f = feats.get(BOND_CODE)
+    if f is not None:
+        p = f["arr"][idx]
+        m = f["ma20"][idx]
+        if not np.isnan(p) and not np.isnan(m) and p > 0 and p >= m:
+            return BOND_CODE
+    return CASH_CODE
+
+
+def evaluate_day_signal(feats, idx, ver_cfg, pool_map=None):
+    """计算单个交易日（含历史日或实时日）在给定版本参数下的目标权重与明细。"""
+    r2_floor = ver_cfg["r2_floor"]
+    vol_target = ver_cfg["vol_target"]
+    dual_split = ver_cfg["enable_dual_growth_split"]
+    use_proxy = ver_cfg["enable_board_proxy"]
+    proxy_lb = ver_cfg["proxy_lookback"]
+
+    cands = []
+    for code in CORE_CODES:
+        f = feats.get(code)
+        if f is None:
+            continue
+        ann = f["ann25"][idx]
+        r2 = f["r2_25"][idx]
+        v20 = f["vol20"][idx]
+        v10 = f["vol10"][idx]
+        md3 = f["min_d3"][idx]
+        if any(np.isnan(x) for x in (ann, r2, v20, v10, md3)):
+            continue
+        dvol = v20 / math.sqrt(250.0)
+        drop_lim = min(LOSS_ZSCORE_CAP, max(LOSS_ZSCORE_FLOOR, LOSS_ZSCORE_K * dvol))
+        if md3 < (1.0 - drop_lim):
+            continue
+        if r2 < r2_floor or not (MIN_SCORE_THRESHOLD < ann < MAX_SCORE_THRESHOLD):
+            continue
+        if code != BOND_CODE:
+            a15 = f["ann15"][idx]
+            if np.isnan(a15) or a15 < 0.0:
+                continue
+        eff_v = max(v10, v20)
+        alloc = 1.0 if (code == BOND_CODE or vol_target is None) else min(1.0, vol_target / eff_v)
+        sc = (alloc * ann) / ((alloc * eff_v) ** VOL_POWER)
+        cands.append({"code": code, "score": float(sc), "alloc": float(alloc), "eff_vol": float(eff_v)})
+
+    cands.sort(key=lambda x: x["score"], reverse=True)
+
+    slots = []
+    if cands:
+        c1 = cands[0]
+        if dual_split and len(cands) >= 2 and c1["code"] in A_GROWTH_SET and cands[1]["code"] in A_GROWTH_SET:
+            slots = [
+                (c1["code"], 0.5, 0.5 * c1["alloc"]),
+                (cands[1]["code"], 0.5, 0.5 * cands[1]["alloc"]),
+            ]
+        else:
+            slots = [(c1["code"], 1.0, c1["alloc"])]
+
+    weights = {}
+    meta_by_code = {}
+    used = set()
+    for s_code, slot_share, w_broad in slots:
+        chosen = s_code
+        p_info = None
+        if use_proxy and pool_map and s_code in pool_map:
+            ranked = []
+            for te in pool_map[s_code]:
+                ft = feats.get(te)
+                if ft is None:
+                    continue
+                arr = ft["arr"]
+                if idx < proxy_lb or np.isnan(arr[idx]) or np.isnan(arr[idx - proxy_lb]) or arr[idx - proxy_lb] <= 0:
+                    continue
+                if te != s_code:
+                    m5 = ft["m5_wan"][idx]
+                    if np.isnan(m5) or m5 < PROXY_MIN_DAILY_MONEY_WAN:
+                        continue
+                a15 = ft["ann15"][idx]
+                md3 = ft["min_d3"][idx]
+                v40 = ft["vol40"][idx]
+                if any(np.isnan(x) for x in (a15, md3, v40)) or a15 < 0.0 or md3 < PROXY_LOSS_1D or v40 <= 0:
+                    continue
+                ret40 = arr[idx] / arr[idx - proxy_lb] - 1.0
+                sc_t = ret40 / math.sqrt(v40)
+                if sc_t > 0.0:
+                    ranked.append((sc_t, ret40, te))
+            ranked.sort(reverse=True)
+            for sc_t, ret40, te in ranked:
+                if te not in used:
+                    chosen = te
+                    p_info = {"ret40": float(ret40), "score40": float(sc_t)}
+                    break
+            if p_info is None and ranked:
+                sc_t, ret40, te = ranked[0]
+                chosen = te
+                p_info = {"ret40": float(ret40), "score40": float(sc_t)}
+
+        used.add(chosen)
+        weights[chosen] = weights.get(chosen, 0.0) + w_broad
+        meta_by_code[chosen] = {
+            "source_board": s_code,
+            "is_defensive": chosen in (BOND_CODE, CASH_CODE),
+            "proxy_ret40": round(p_info["ret40"] * 100.0, 2) if p_info else None,
+            "proxy_score": round(p_info["score40"], 3) if p_info else None,
+        }
+
+    used_w = float(sum(weights.values())) if weights else 0.0
+    rem = max(0.0, 1.0 - used_w)
+    if rem > 0.02:
+        def_code = pick_defensive_at(feats, idx)
+        weights[def_code] = weights.get(def_code, 0.0) + rem
+        if def_code not in meta_by_code:
+            meta_by_code[def_code] = {
+                "source_board": None,
+                "is_defensive": True,
+                "proxy_ret40": None,
+                "proxy_score": None,
+            }
+
+    return weights, meta_by_code
+
+
+# ==================== 5. 历史回测引擎（截至上一交易日收盘，按天落盘缓存） ====================
+
+def _calc_range_stats(nav_s, bench_s, trade_dates_set):
+    if len(nav_s) < 5:
+        return None
+    nav_norm = nav_s / nav_s.iloc[0]
+    rets = nav_norm.pct_change().dropna()
+    tot = float(nav_norm.iloc[-1] - 1.0)
+    n_days = max(1, len(rets))
+    cagr = float((1.0 + tot) ** (250.0 / n_days) - 1.0) if (1.0 + tot) > 0 else -1.0
+    vol = float(rets.std()) * math.sqrt(250.0) if len(rets) > 1 else 0.0
+    sharpe = float((cagr - 0.04) / vol) if vol > 1e-8 else 0.0
+    dd = nav_norm / nav_norm.cummax() - 1.0
+    mdd = float(dd.min())
+    trough_dt = dd.idxmin()
+    peak_dt = nav_norm.loc[:trough_dt].idxmax()
+    win_days = float((rets > 0).mean()) * 100.0 if len(rets) > 0 else 0.0
+
+    b_ret = None
+    if bench_s is not None and len(bench_s) >= 2:
+        b_sub = bench_s.reindex(nav_s.index).ffill().bfill()
+        if b_sub.iloc[0] > 0:
+            b_ret = round(float(b_sub.iloc[-1] / b_sub.iloc[0] - 1.0) * 100.0, 2)
+
+    t_cnt = sum(1 for d in trade_dates_set if nav_s.index[0] <= d <= nav_s.index[-1])
+    return {
+        "startDate": str(nav_s.index[0])[:10],
+        "endDate": str(nav_s.index[-1])[:10],
+        "totalReturn": round(tot * 100.0, 2),
+        "cagr": round(cagr * 100.0, 2),
+        "volatility": round(vol * 100.0, 2),
+        "sharpe": round(sharpe, 2),
+        "maxDrawdown": round(mdd * 100.0, 2),
+        "mddStart": str(peak_dt)[:10],
+        "mddEnd": str(trough_dt)[:10],
+        "winDayRate": round(win_days, 1),
+        "rebalanceCount": int(t_cnt),
+        "benchReturn": b_ret,
+    }
+
+
+def run_historical_backtests(close_df, money_wan_df, feats, industry_codes, name_map, end_day_str):
+    """运行三版本 2020-01-02 ~ end_day_str 的完整历史回测并按天缓存。"""
+    cached = _read_json(BACKTEST_CACHE_FILE)
+    if (
+        cached.get("schema") == BT_SCHEMA
+        and cached.get("asOf") == end_day_str
+        and isinstance(cached.get("versions"), dict)
+        and len(cached["versions"]) == len(VERSIONS)
+    ):
+        return cached
+
+    _log(f"计算历史回测 ({BACKTEST_START_DATE} ~ {end_day_str})...")
+    sub_dates = close_df.loc[BACKTEST_START_DATE:end_day_str].index
+    if len(sub_dates) < 30:
+        return None
+
+    rets_df = close_df.pct_change()
+    d2i = {d: i for i, d in enumerate(close_df.index)}
+
+    # 按月预计算全市场动态发现池（仅计算一次，供均衡版 & 激进版共享，极快！）
+    monthly_pools = {}
+    last_ym = None
+    cur_pool = {"159915": ["159915"], "588000": ["588000"], "588220": ["588220"]}
+    for dt in sub_dates:
+        ym = (dt.year, dt.month)
+        if ym != last_ym:
+            cur_pool, _, _ = discover_dynamic_pools_at(rets_df, money_wan_df, d2i[dt], industry_codes, name_map)
+            last_ym = ym
+        monthly_pools[dt] = cur_pool
+
+    bench_s = close_df[HS300_CODE].loc[sub_dates].ffill().bfill() if HS300_CODE in close_df.columns else None
+    nav_series_map = {}
+    ver_results = {}
+
+    for ver in VERSIONS:
+        vkey = ver["key"]
+        nav = 1.0
+        weights = {}
+        entry_dates = {}
+        last_meta = {}
+        nav_pts = []
+        recent_trades = []
+        trade_dates = set()
+
+        for dt in sub_dates:
+            idx = d2i[dt]
+            dt_s = dt.strftime("%Y-%m-%d")
+
+            # 1. 先按昨日收盘持仓结算今日收益
+            if idx > 0 and weights:
+                dr = 0.0
+                for c, w in weights.items():
+                    p0 = feats[c]["arr"][idx - 1]
+                    p1 = feats[c]["arr"][idx]
+                    if not np.isnan(p0) and not np.isnan(p1) and p0 > 0:
+                        dr += w * (p1 / p0 - 1.0)
+                nav *= (1.0 + dr)
+
+            # 2. 当日按策略信号调仓（10% 漂移死区 + 双边万二费率，银华日利免佣）
+            new_w, meta_map = evaluate_day_signal(feats, idx, ver, monthly_pools[dt] if ver["enable_board_proxy"] else None)
+            actual_w = dict(weights)
+            cost = 0.0
+            sold_items = []
+            bought_items = []
+            changed_today = False
+
+            for s in set(weights.keys()) | set(new_w.keys()):
+                ow = weights.get(s, 0.0)
+                nw = new_w.get(s, 0.0)
+                if ow > 0 and nw > 0 and abs(nw - ow) < REBAL_TOL:
+                    continue
+                dw = nw - ow
+                if abs(dw) > 1e-4:
+                    changed_today = True
+                    if s != CASH_CODE:
+                        cost += abs(dw) * 0.0002  # 万一佣金 + 万一滑点（对齐聚宽）
+                    actual_w[s] = nw
+                    if dw < 0:
+                        sold_items.append(f"{name_map.get(s, s)}({ow*100:.0f}%→{nw*100:.0f}%)")
+                    else:
+                        bought_items.append(f"{name_map.get(s, s)}({ow*100:.0f}%→{nw*100:.0f}%)")
+
+            actual_w = {k: v for k, v in actual_w.items() if v > 1e-4}
+            tot_w = sum(actual_w.values())
+            if tot_w > 1.0001:
+                actual_w = {k: v / tot_w for k, v in actual_w.items()}
+
+            if changed_today:
+                nav *= (1.0 - cost)
+                trade_dates.add(dt)
+                for s in list(entry_dates.keys()):
+                    if s not in actual_w:
+                        del entry_dates[s]
+                for s in actual_w:
+                    if s not in entry_dates:
+                        entry_dates[s] = dt_s
+                recent_trades.append({
+                    "date": dt_s,
+                    "sold": sold_items,
+                    "bought": bought_items,
+                    "target": " + ".join(
+                        f"{name_map.get(k, k)} {v*100:.0f}%"
+                        for k, v in sorted(actual_w.items(), key=lambda kv: -kv[1])
+                    ),
+                })
+
+            weights = actual_w
+            last_meta = meta_map
+            nav_pts.append((dt, nav))
+
+        nav_s = pd.Series([v for _, v in nav_pts], index=[d for d, _ in nav_pts])
+        nav_series_map[vkey] = nav_s
+
+        # 3 个回测区间统计：近1年 / 近3年 / 2020至今
+        last_dt = nav_s.index[-1]
+        ranges = {}
+        for rkey, yrs in (("1y", 1), ("3y", 3), ("all", None)):
+            if yrs is None:
+                sub_nav = nav_s
+            else:
+                cutoff = last_dt - pd.DateOffset(years=yrs)
+                sub_nav = nav_s.loc[nav_s.index >= cutoff]
+            ranges[rkey] = _calc_range_stats(sub_nav, bench_s, trade_dates)
+
+        # 分年度统计
+        yearly = []
+        prev_end_nav = float(nav_s.iloc[0])
+        prev_end_b = float(bench_s.iloc[0]) if bench_s is not None else None
+        for yr in sorted(set(nav_s.index.year)):
+            sub_y = nav_s.loc[nav_s.index.year == yr]
+            if len(sub_y) < 2:
+                continue
+            y_ret = (float(sub_y.iloc[-1]) / prev_end_nav - 1.0) * 100.0
+            y_mdd = float((sub_y / sub_y.cummax() - 1.0).min()) * 100.0
+            b_yr = None
+            if bench_s is not None and prev_end_b and prev_end_b > 0:
+                sub_by = bench_s.loc[bench_s.index.year == yr]
+                if len(sub_by) > 0:
+                    b_yr = round((float(sub_by.iloc[-1]) / prev_end_b - 1.0) * 100.0, 2)
+                    prev_end_b = float(sub_by.iloc[-1])
+            yearly.append({
+                "year": int(yr),
+                "ret": round(y_ret, 2),
+                "mdd": round(y_mdd, 2),
+                "benchRet": b_yr,
+            })
+            prev_end_nav = float(sub_y.iloc[-1])
+
+        # 截至上一交易日收盘确认的「当前持仓」
+        cur_holdings = []
+        for c, w in sorted(weights.items(), key=lambda kv: (kv[0] in (BOND_CODE, CASH_CODE), -kv[1])):
+            ed = entry_dates.get(c, end_day_str)
+            hold_days = int(len(nav_s.loc[ed:])) if ed in [d.strftime("%Y-%m-%d") for d in nav_s.index] else 1
+            mm = last_meta.get(c) or {}
+            sb = mm.get("source_board")
+            cur_holdings.append({
+                "code": c,
+                "name": name_map.get(c, c),
+                "weight": round(w * 100.0, 1),
+                "entryDate": ed,
+                "holdDays": hold_days,
+                "isDefensive": c in (BOND_CODE, CASH_CODE),
+                "sourceBoard": sb,
+                "sourceBoardName": name_map.get(sb, sb) if sb else None,
+            })
+
+        ver_results[vkey] = {
+            "asOf": end_day_str,
+            "currentHoldings": cur_holdings,
+            "ranges": ranges,
+            "yearly": yearly,
+            "recentTrades": list(reversed(recent_trades[-20:])),
+        }
+
+    # 统一构造精简共享净值曲线（每 3 个交易日采样 + 保留首尾，约 550 点，gzip 后 ~20KB）
+    all_idx = list(range(len(sub_dates)))
+    sample_idx = all_idx[::3]
+    if sample_idx[-1] != all_idx[-1]:
+        sample_idx.append(all_idx[-1])
+
+    b0 = float(bench_s.iloc[0]) if bench_s is not None and bench_s.iloc[0] > 0 else None
+    curve = []
+    for k in sample_idx:
+        dt = sub_dates[k]
+        pt = {
+            "day": dt.strftime("%Y-%m-%d"),
+            "conservative": round(float(nav_series_map["conservative"].iloc[k]), 4),
+            "balanced": round(float(nav_series_map["balanced"].iloc[k]), 4),
+            "aggressive": round(float(nav_series_map["aggressive"].iloc[k]), 4),
+        }
+        if b0:
+            pt["hs300"] = round(float(bench_s.iloc[k]) / b0, 4)
+        curve.append(pt)
+
+    result = {
+        "schema": BT_SCHEMA,
+        "asOf": end_day_str,
+        "startDate": str(sub_dates[0])[:10],
+        "versions": ver_results,
+        "equityCurve": curve,
+    }
+    _atomic_write_json(BACKTEST_CACHE_FILE, result)
+    return result
+
+
+# ==================== 6. 实盘宽基雷达与动态子池明细构造 ====================
+
+def build_broad_board(feats, idx, rt_map, name_map):
+    rows = []
+    for code in CORE_CODES:
+        f = feats.get(code)
+        if f is None:
+            continue
+        p = float(f["arr"][idx])
+        ann25 = f["ann25"][idx]
+        r2 = f["r2_25"][idx]
+        ann15 = f["ann15"][idx]
+        v20 = f["vol20"][idx]
+        v10 = f["vol10"][idx]
+        md3 = f["min_d3"][idx]
+        eff_v = max(v10, v20) if not np.isnan(v10) and not np.isnan(v20) else np.nan
+        dvol = v20 / math.sqrt(250.0) if not np.isnan(v20) else 0.02
+        drop_lim = min(LOSS_ZSCORE_CAP, max(LOSS_ZSCORE_FLOOR, LOSS_ZSCORE_K * dvol))
+        loss_th = 1.0 - drop_lim
+
+        status = "正常"
+        if np.isnan(ann25) or np.isnan(r2) or np.isnan(md3):
+            status = "数据不足"
+        elif md3 < loss_th:
+            status = "暴跌拦截"
+        elif ann25 >= MAX_SCORE_THRESHOLD:
+            status = "过热拦截"
+        elif ann25 <= MIN_SCORE_THRESHOLD:
+            status = "斜率为负"
+        elif code != BOND_CODE and (np.isnan(ann15) or ann15 < 0.0):
+            status = "15日转弱"
+        elif r2 < 0.10:
+            status = "杂波过滤"
+        elif r2 < 0.20:
+            status = "仅激进合格"
+
+        # 分别算稳健/均衡版得分 (r2>=0.20, vol_target=0.28) 与激进版得分 (r2>=0.10, vol_target=None)
+        sc_std = None
+        alloc_std = 0.0
+        if status == "正常":
+            alloc_std = 1.0 if code == BOND_CODE else min(1.0, 0.28 / eff_v)
+            sc_std = (alloc_std * ann25) / ((alloc_std * eff_v) ** VOL_POWER)
+
+        sc_agg = None
+        if status in ("正常", "仅激进合格"):
+            sc_agg = ann25 / (eff_v ** VOL_POWER)
+
+        rt = rt_map.get(code) or {}
+        chg = rt.get("change_pct")
+        if chg is None and idx > 0 and f["arr"][idx - 1] > 0:
+            chg = round((p / float(f["arr"][idx - 1]) - 1.0) * 100.0, 2)
+
+        rows.append({
+            "code": code,
+            "name": name_map.get(code, code),
+            "price": round(p, 3),
+            "changePct": chg,
+            "ann25": round(float(ann25) * 100.0, 1) if not np.isnan(ann25) else None,
+            "ann15": round(float(ann15) * 100.0, 1) if not np.isnan(ann15) else None,
+            "r2": round(float(r2), 3) if not np.isnan(r2) else None,
+            "effVol": round(float(eff_v) * 100.0, 1) if not np.isnan(eff_v) else None,
+            "dropLimit": round(drop_lim * 100.0, 1),
+            "allocStd": round(alloc_std * 100.0, 1),
+            "scoreStd": round(float(sc_std), 3) if sc_std is not None else None,
+            "scoreAgg": round(float(sc_agg), 3) if sc_agg is not None else None,
+            "status": status,
+        })
+
+    rows.sort(key=lambda x: (x["scoreStd"] is None, -(x["scoreStd"] or -999.0), -(x["scoreAgg"] or -999.0)))
+    return rows
+
+
+def build_dynamic_pool_view(feats, idx, pool_map, corr_lookup, avg_m_map, rt_map, name_map):
+    out = {}
+    for b_code, key in (("159915", "chinext"), ("588000", "kc50"), ("588220", "kc100")):
+        items = []
+        for te in pool_map.get(b_code, []):
+            ft = feats.get(te)
+            if ft is None:
+                continue
+            arr = ft["arr"]
+            p = float(arr[idx])
+            if np.isnan(p) or p <= 0:
+                continue
+            ret40 = (p / float(arr[idx - 40]) - 1.0) if idx >= 40 and not np.isnan(arr[idx - 40]) and arr[idx - 40] > 0 else np.nan
+            v40 = ft["vol40"][idx]
+            a15 = ft["ann15"][idx]
+            md3 = ft["min_d3"][idx]
+            m5 = ft["m5_wan"][idx]
+            sc40 = (ret40 / math.sqrt(v40)) if (not np.isnan(ret40) and not np.isnan(v40) and v40 > 0) else np.nan
+
+            status = "合格"
+            if te != b_code and (np.isnan(m5) or m5 < PROXY_MIN_DAILY_MONEY_WAN):
+                status = "流动性不足"
+            elif np.isnan(md3) or md3 < PROXY_LOSS_1D:
+                status = "暴跌熔断"
+            elif np.isnan(a15) or a15 < 0.0:
+                status = "15日转弱"
+            elif np.isnan(sc40) or sc40 <= 0.0:
+                status = "40日走弱"
+
+            rt = rt_map.get(te) or {}
+            chg = rt.get("change_pct")
+            if chg is None and idx > 0 and arr[idx - 1] > 0:
+                chg = round((p / float(arr[idx - 1]) - 1.0) * 100.0, 2)
+
+            items.append({
+                "code": te,
+                "name": name_map.get(te, te),
+                "isFallback": te == b_code,
+                "price": round(p, 3),
+                "changePct": chg,
+                "ret40": round(float(ret40) * 100.0, 2) if not np.isnan(ret40) else None,
+                "ann15": round(float(a15) * 100.0, 1) if not np.isnan(a15) else None,
+                "score40": round(float(sc40), 3) if not np.isnan(sc40) else None,
+                "corr120": corr_lookup.get((b_code, te), 1.0 if te == b_code else None),
+                "avgMoneyYi": round(avg_m_map.get(te, float(m5) if not np.isnan(m5) else 0.0) / 10000.0, 2),
+                "status": status,
+            })
+
+        items.sort(key=lambda x: (x["status"] != "合格", -(x["score40"] if x["score40"] is not None else -999.0)))
+        out[key] = items[:12]
+    return out
+
+
+def compute_action_diff(cur_holdings, rec_holdings, name_map):
+    cur_map = {h["code"]: h["weight"] for h in cur_holdings}
+    rec_map = {h["code"]: h["weight"] for h in rec_holdings}
+    orders = []
+    for c in set(cur_map.keys()) | set(rec_map.keys()):
+        ow = cur_map.get(c, 0.0)
+        nw = rec_map.get(c, 0.0)
+        if ow > 0 and nw > 0 and abs(nw - ow) < REBAL_TOL * 100.0:
+            continue
+        if abs(nw - ow) < 1.0:
+            continue
+        if ow == 0 and nw > 0:
+            side = "买入"
+        elif nw == 0 and ow > 0:
+            side = "清仓"
+        elif nw > ow:
+            side = "加仓"
+        else:
+            side = "减仓"
+        orders.append({
+            "side": side,
+            "code": c,
+            "name": name_map.get(c, c),
+            "fromWeight": round(ow, 1),
+            "toWeight": round(nw, 1),
+        })
+
+    orders.sort(key=lambda x: (0 if x["side"] in ("清仓", "减仓") else 1, -abs(x["toWeight"] - x["fromWeight"])))
+    if not orders:
+        return {
+            "type": "hold",
+            "label": "继续持有",
+            "changed": False,
+            "summary": "实时计算结果与昨日确认持仓一致（未超 10% 漂移死区），无需操作。",
+            "orders": [],
+        }
+
+    all_def = all(h["isDefensive"] for h in rec_holdings)
+    parts = [f"{o['side']} {o['name']}({o['fromWeight']:.0f}%→{o['toWeight']:.0f}%)" for o in orders]
+    if all_def:
+        return {
+            "type": "defend",
+            "label": "切入防御",
+            "changed": True,
+            "summary": "建议 14:20 前执行：" + "；".join(parts),
+            "orders": orders,
+        }
+    return {
+        "type": "rebalance",
+        "label": "建议调仓",
+        "changed": True,
+        "summary": "建议 14:20 执行：" + "；".join(parts),
+        "orders": orders,
+    }
+
+
+# ==================== 7. 主流程 ====================
+
+def main():
+    t0 = time.time()
+    now = datetime.now()
+
+    # 1. 构建全市场 ETF 列表（核心 6 宽基 + 防御/锚点 + 新浪实时全市场纯行业）
+    industry_items, uni_source = fetch_sina_etf_universe()
+    all_metas_map = {}
+    for m in CORE_POOL + EXTRA_ANCHORS:
+        all_metas_map[m["code"]] = dict(m)
+    for m in industry_items:
+        if m["code"] not in all_metas_map:
+            all_metas_map[m["code"]] = dict(m)
+    all_metas = list(all_metas_map.values())
+    name_map = {m["code"]: m["name"] for m in all_metas}
+    industry_codes = [m["code"] for m in industry_items if m["code"] not in CORE_CODES and m["code"] not in (BOND_CODE, CASH_CODE, HS300_CODE)]
+
+    # 2. 同步持久化的前复权历史日线（按天增量）
+    kline_cache = sync_all_klines(all_metas)
+
+    # 3. 实时拉取全部标的的最新行情（腾讯批量接口，绝不缓存）
+    rt_map = fetch_realtime_batch(all_metas)
+
+    # 确定最新实时交易日 & 上一已确认交易日
+    rt_dates = [v["trade_date"] for v in rt_map.values() if v.get("trade_date")]
+    quote_date = max(rt_dates) if rt_dates else now.strftime("%Y-%m-%d")
+    rt_times = [v["trade_time"] for v in rt_map.values() if v.get("trade_date") == quote_date and v.get("trade_time")]
+    quote_time = max(rt_times) if rt_times else ""
+
+    # 组装对齐的日频收盘价矩阵 & 成交额矩阵（万元）
+    close_series = {}
+    money_series = {}
+    for m in all_metas:
+        code = m["code"]
+        sym = f"{m['market']}{code}"
+        rows = (kline_cache.get(sym) or {}).get("rows") or []
+        if not rows:
+            continue
+        c_dict = {}
+        m_dict = {}
+        for day, c, v_lots in rows:
+            c_dict[day] = float(c)
+            # 腾讯日线 volume 单位为手(100股)，转为成交额万元 = 手 * 100 * 收盘价 / 10000 = 手 * 收盘价 / 100
+            m_dict[day] = float(v_lots) * float(c) / 100.0
+        # 注入/更新实时价作为 quote_date 当日交易点
+        rt = rt_map.get(code)
+        if rt and rt.get("price", 0) > 0 and rt.get("trade_date") == quote_date:
+            c_dict[quote_date] = float(rt["price"])
+            if rt.get("volume_lots", 0) > 0:
+                m_dict[quote_date] = float(rt["volume_lots"]) * float(rt["price"]) / 100.0
+        close_series[code] = pd.Series(c_dict)
+        money_series[code] = pd.Series(m_dict)
+
+    if "159915" not in close_series or len(close_series["159915"]) < 60:
+        print(json.dumps({
+            "code": 500,
+            "message": "未能拉取核心宽基历史K线，请检查腾讯行情接口网络与 DATA_DIR 缓存",
+            "data": None,
+        }, ensure_ascii=False))
+        return
+
+    close_df = pd.DataFrame(close_series).sort_index()
+    money_wan_df = pd.DataFrame(money_series).reindex(close_df.index)
+    close_df.index = pd.to_datetime(close_df.index)
+    money_wan_df.index = close_df.index
+
+    # 切分：live_idx = 最新交易日（盘中即今日实时；盘后/休市即最近交易日）
+    #       prev_confirmed_date = 紧邻 live_idx 的上一个完整交易日（历史回测与昨日确认持仓的终点）
+    all_days = close_df.index
+    live_idx = len(all_days) - 1
+    live_day_str = all_days[live_idx].strftime("%Y-%m-%d")
+    prev_idx = max(0, live_idx - 1)
+    prev_confirmed_date = all_days[prev_idx].strftime("%Y-%m-%d")
+
+    # 交易时段状态判断
+    today_str = now.strftime("%Y-%m-%d")
+    hm = now.hour * 100 + now.minute
+    is_trading_day = (live_day_str == today_str) and (now.weekday() < 5)
+    in_session = is_trading_day and ((930 <= hm <= 1130) or (1300 <= hm <= 1500))
+    if in_session:
+        market_status = "盘中实时计算"
+    elif is_trading_day and hm < 930:
+        market_status = "盘前待开盘"
+    elif is_trading_day and hm > 1500:
+        market_status = "今日已收盘"
+    else:
+        market_status = f"休市 · 最新交易日 {live_day_str}"
+
+    # 4. 优先读当日已缓存的历史回测（命中时仅对最近 160 日算实盘特征，提速 ~10 倍至 <1s！）
+    bt_cached = _read_json(BACKTEST_CACHE_FILE)
+    bt_hit = (
+        bt_cached.get("schema") == BT_SCHEMA
+        and bt_cached.get("asOf") == prev_confirmed_date
+        and isinstance(bt_cached.get("versions"), dict)
+        and len(bt_cached["versions"]) == len(VERSIONS)
+    )
+    if bt_hit:
+        bt_data = bt_cached
+        tail_n = min(len(close_df), 160)
+        c_live = close_df.iloc[-tail_n:]
+        m_live = money_wan_df.iloc[-tail_n:]
+        feats_live = precompute_features(c_live, m_live)
+        live_idx_use = len(c_live) - 1
+        rets_live = c_live.pct_change()
+    else:
+        feats_full = precompute_features(close_df, money_wan_df)
+        bt_data = run_historical_backtests(
+            close_df.iloc[: prev_idx + 1],
+            money_wan_df.iloc[: prev_idx + 1],
+            feats_full,
+            industry_codes,
+            name_map,
+            prev_confirmed_date,
+        )
+        feats_live = feats_full
+        live_idx_use = live_idx
+        rets_live = close_df.pct_change()
+        m_live = money_wan_df
+
+    # 6. 实时计算今日（live_idx_use）全市场动态发现子池 + 三版本实时推荐持仓
+    live_pool_map, live_corr_lookup, live_avg_m = discover_dynamic_pools_at(
+        rets_live, m_live, live_idx_use, industry_codes, name_map
+    )
+
+    versions_out = []
+    for ver in VERSIONS:
+        vkey = ver["key"]
+        bt_v = (bt_data or {}).get("versions", {}).get(vkey) or {}
+        raw_cur = bt_v.get("currentHoldings") or []
+        cur_holdings = []
+        for item in raw_cur:
+            c = item["code"]
+            f_c = feats_live.get(c)
+            p_now = float(f_c["arr"][live_idx_use]) if f_c is not None else None
+            rt = rt_map.get(c) or {}
+            chg = rt.get("change_pct")
+            if chg is None and f_c is not None and p_now is not None and live_idx_use > 0 and f_c["arr"][live_idx_use - 1] > 0:
+                chg = round((p_now / float(f_c["arr"][live_idx_use - 1]) - 1.0) * 100.0, 2)
+            enriched = dict(item)
+            if p_now is not None and not np.isnan(p_now):
+                enriched["price"] = round(p_now, 3)
+            if chg is not None:
+                enriched["changePct"] = chg
+            cur_holdings.append(enriched)
+
+        rec_w, rec_meta = evaluate_day_signal(
+            feats_live, live_idx_use, ver, live_pool_map if ver["enable_board_proxy"] else None
+        )
+        rec_holdings = []
+        for c, w in sorted(rec_w.items(), key=lambda kv: (kv[0] in (BOND_CODE, CASH_CODE), -kv[1])):
+            mm = rec_meta.get(c) or {}
+            sb = mm.get("source_board")
+            f_c = feats_live.get(c)
+            p_now = float(f_c["arr"][live_idx_use]) if f_c is not None else 0.0
+            rt = rt_map.get(c) or {}
+            chg = rt.get("change_pct")
+            if chg is None and f_c is not None and live_idx_use > 0 and f_c["arr"][live_idx_use - 1] > 0:
+                chg = round((p_now / float(f_c["arr"][live_idx_use - 1]) - 1.0) * 100.0, 2)
+            rec_holdings.append({
+                "code": c,
+                "name": name_map.get(c, c),
+                "weight": round(w * 100.0, 1),
+                "price": round(p_now, 3),
+                "changePct": chg,
+                "isDefensive": c in (BOND_CODE, CASH_CODE),
+                "sourceBoard": sb,
+                "sourceBoardName": name_map.get(sb, sb) if sb else None,
+                "proxyRet40": mm.get("proxy_ret40"),
+                "proxyScore": mm.get("proxy_score"),
+            })
+
+        action = compute_action_diff(cur_holdings, rec_holdings, name_map)
+
+        versions_out.append({
+            "key": vkey,
+            "name": ver["name"],
+            "subtitle": ver["subtitle"],
+            "badge": ver["badge"],
+            "tagline": ver["tagline"],
+            "paramsDoc": ver["params_doc"],
+            "params": {
+                "enableBoardProxy": ver["enable_board_proxy"],
+                "proxyLookback": ver["proxy_lookback"],
+                "reCapExecVol": ver["re_cap_exec_vol"],
+                "enableDualGrowthSplit": ver["enable_dual_growth_split"],
+                "r2Floor": ver["r2_floor"],
+                "volTarget": ver["vol_target"],
+            },
+            "currentHoldings": cur_holdings,
+            "recommendedHoldings": rec_holdings,
+            "action": action,
+            "backtest": {
+                "asOf": bt_v.get("asOf", prev_confirmed_date),
+                "ranges": bt_v.get("ranges") or {},
+                "yearly": bt_v.get("yearly") or [],
+                "recentTrades": bt_v.get("recentTrades") or [],
+            },
+        })
+
+    # 7. 构造透明诊断视图（第一层6宽基雷达 + 第二层今日动态行业子池）
+    broad_board = build_broad_board(feats_live, live_idx_use, rt_map, name_map)
+    dynamic_pools = build_dynamic_pool_view(
+        feats_live, live_idx_use, live_pool_map, live_corr_lookup, live_avg_m, rt_map, name_map
+    )
+
+    cost_ms = int((time.time() - t0) * 1000)
+    payload = {
+        "code": 200,
+        "message": "success",
+        "data": {
+            "meta": {
+                "timestamp": now.isoformat(),
+                "quoteDate": live_day_str,
+                "quoteTime": quote_time,
+                "prevConfirmedDate": prev_confirmed_date,
+                "isTradingDay": is_trading_day,
+                "inSession": in_session,
+                "marketStatus": market_status,
+                "dataSource": f"腾讯实时+前复权K线 · {uni_source}",
+                "universeCount": len(all_metas),
+                "industryCount": len(industry_codes),
+                "backtestStart": (bt_data or {}).get("startDate", BACKTEST_START_DATE),
+                "backtestAsOf": prev_confirmed_date,
+                "backtestNote": "历史回测截至上一交易日收盘（公网免费接口无多年 14:20 分钟线，按前复权日收盘价近似 14:20 执行，双边万二费率）；当日推荐按此刻实时价重算，建议每日 14:20 刷新执行。",
+                "costMs": cost_ms,
+            },
+            "versions": versions_out,
+            "equityCurve": (bt_data or {}).get("equityCurve") or [],
+            "broadBoard": broad_board,
+            "dynamicPools": {
+                "asOf": prev_confirmed_date,
+                "chinext": dynamic_pools["chinext"],
+                "kc50": dynamic_pools["kc50"],
+                "kc100": dynamic_pools["kc100"],
+            },
+        },
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()

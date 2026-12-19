@@ -600,6 +600,174 @@ export function getNationalTeam(): Promise<NationalTeamResponse> {
   return fetchAPI<NationalTeamResponse>('/api/strategy/national-team');
 }
 
+// ===== AI 轮动策略（稳健 / 均衡 / 激进三版本） =====
+
+export interface AiRotationParamDoc {
+  label: string;
+  value: string;
+  meaning: string;
+}
+
+export interface AiRotationHolding {
+  code: string;
+  name: string;
+  weight: number;
+  entryDate?: string;
+  holdDays?: number;
+  price?: number;
+  changePct?: number | null;
+  isDefensive: boolean;
+  sourceBoard?: string | null;
+  sourceBoardName?: string | null;
+  proxyRet40?: number | null;
+  proxyScore?: number | null;
+}
+
+export interface AiRotationOrder {
+  side: '买入' | '清仓' | '加仓' | '减仓';
+  code: string;
+  name: string;
+  fromWeight: number;
+  toWeight: number;
+}
+
+export interface AiRotationAction {
+  type: 'hold' | 'rebalance' | 'defend';
+  label: string;
+  changed: boolean;
+  summary: string;
+  orders: AiRotationOrder[];
+}
+
+export interface AiRotationRangeStats {
+  startDate: string;
+  endDate: string;
+  totalReturn: number;
+  cagr: number;
+  volatility: number;
+  sharpe: number;
+  maxDrawdown: number;
+  mddStart: string;
+  mddEnd: string;
+  winDayRate: number;
+  rebalanceCount: number;
+  benchReturn: number | null;
+}
+
+export interface AiRotationYearly {
+  year: number;
+  ret: number;
+  mdd: number;
+  benchRet: number | null;
+}
+
+export interface AiRotationTradeRecord {
+  date: string;
+  sold: string[];
+  bought: string[];
+  target: string;
+}
+
+export interface AiRotationVersion {
+  key: 'conservative' | 'balanced' | 'aggressive';
+  name: string;
+  subtitle: string;
+  badge: string;
+  tagline: string;
+  paramsDoc: AiRotationParamDoc[];
+  params: {
+    enableBoardProxy: boolean;
+    proxyLookback: number;
+    reCapExecVol: boolean;
+    enableDualGrowthSplit: boolean;
+    r2Floor: number;
+    volTarget: number | null;
+  };
+  currentHoldings: AiRotationHolding[];
+  recommendedHoldings: AiRotationHolding[];
+  action: AiRotationAction;
+  backtest: {
+    asOf: string;
+    ranges: Record<'1y' | '3y' | 'all', AiRotationRangeStats | null>;
+    yearly: AiRotationYearly[];
+    recentTrades: AiRotationTradeRecord[];
+  };
+}
+
+export interface AiRotationCurvePoint {
+  day: string;
+  conservative: number;
+  balanced: number;
+  aggressive: number;
+  hs300?: number;
+}
+
+export interface AiRotationBroadRow {
+  code: string;
+  name: string;
+  price: number;
+  changePct: number | null;
+  ann25: number | null;
+  ann15: number | null;
+  r2: number | null;
+  effVol: number | null;
+  dropLimit: number;
+  allocStd: number;
+  scoreStd: number | null;
+  scoreAgg: number | null;
+  status: string;
+}
+
+export interface AiRotationPoolItem {
+  code: string;
+  name: string;
+  isFallback: boolean;
+  price: number;
+  changePct: number | null;
+  ret40: number | null;
+  ann15: number | null;
+  score40: number | null;
+  corr120: number | null;
+  avgMoneyYi: number;
+  status: string;
+}
+
+export interface AiRotationResponse {
+  code: number;
+  message: string;
+  data: {
+    meta: {
+      timestamp: string;
+      quoteDate: string;
+      quoteTime: string;
+      prevConfirmedDate: string;
+      isTradingDay: boolean;
+      inSession: boolean;
+      marketStatus: string;
+      dataSource: string;
+      universeCount: number;
+      industryCount: number;
+      backtestStart: string;
+      backtestAsOf: string;
+      backtestNote: string;
+      costMs: number;
+    };
+    versions: AiRotationVersion[];
+    equityCurve: AiRotationCurvePoint[];
+    broadBoard: AiRotationBroadRow[];
+    dynamicPools: {
+      asOf: string;
+      chinext: AiRotationPoolItem[];
+      kc50: AiRotationPoolItem[];
+      kc100: AiRotationPoolItem[];
+    };
+  };
+}
+
+export function getAiRotationStrategy(): Promise<AiRotationResponse> {
+  return fetchAPI<AiRotationResponse>('/api/strategy/ai-rotation');
+}
+
 // ETF配置相关API
 export interface EtfConfig {
   id: number;

@@ -187,6 +187,7 @@ def _start_warmup():
         ('oversold', _compute_oversold),
         ('cyb-dividend', _compute_cyb_dividend),
         ('national-team', _compute_national_team),
+        ('ai-rotation', _compute_ai_rotation),
     ])
 
 
@@ -353,6 +354,19 @@ def get_national_team_strategy():
 def _compute_national_team():
     try:
         return _run_script("monitor_national_team.py", timeout=60)
+    except Exception as e:
+        return {"code": 500, "message": str(e)}
+
+
+@app.get("/api/strategy/ai-rotation")
+def get_ai_rotation_strategy():
+    """获取 AI 轮动策略（稳健/均衡/激进三版本实时推荐 + 截至昨日历史回测）"""
+    return _trace("ai-rotation", _compute_ai_rotation)
+
+
+def _compute_ai_rotation():
+    try:
+        return _run_script("calculate_ai_rotation.py", timeout=120)
     except Exception as e:
         return {"code": 500, "message": str(e)}
 
