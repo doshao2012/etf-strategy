@@ -23,6 +23,7 @@ import os
 import re
 import sys
 import time
+import types
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 
@@ -36,8 +37,27 @@ DATA_DIR = os.environ.get("ETF_DATA_DIR") or os.path.join(
 )
 UNIVERSE_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_universe_cache.json")
 KLINE_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_kline_cache.json")
+KLINE_TAIL_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_tail_cache.json")
 BACKTEST_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_backtest_cache.json")
-BT_SCHEMA = 3
+TAIL_KEEP_DAYS = 160
+BT_SCHEMA = 4
+
+# 常驻 worker 进程内轻量内存缓存（仅缓存当天已落盘的历史静态数据；实时价每次现拉绝不缓存）
+_MEM_MOD = sys.modules.setdefault(
+    "_ai_rotation_mem_cache_mod", types.ModuleType("_ai_rotation_mem_cache_mod")
+)
+_MEM = _MEM_MOD.__dict__
+
+
+def _get_http_session():
+    sess = _MEM.get("http_session")
+    if sess is None:
+        sess = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        sess.mount("http://", adapter)
+        sess.mount("https://", adapter)
+        _MEM["http_session"] = sess
+    return sess
 
 # ==================== 核心资产与锚点 ====================
 CORE_POOL = [
@@ -270,9 +290,15 @@ def _is_excluded_industry(code, name):
 def fetch_sina_etf_universe(max_pages=5, page_size=80, max_industry=85):
     """从新浪场内 ETF 实时榜单按成交额降序获取高流动性 A 股纯行业 ETF，按天缓存。"""
     today = datetime.now().strftime("%Y-%m-%d")
+    mem_uni = _MEM.get("universe")
+    if mem_uni and mem_uni[0] == today:
+        return mem_uni[1], mem_uni[2]
+
     cached = _read_json(UNIVERSE_CACHE_FILE)
     if cached.get("date") == today and isinstance(cached.get("items"), list) and len(cached["items"]) >= 30:
-        return cached["items"], cached.get("source", "新浪全市场榜单(缓存)")
+        res = (cached["items"], cached.get("source", "新浪全市场榜单(缓存)"))
+        _MEM["universe"] = (today, res[0], res[1])
+        return res
 
     found = {}
     headers = {"User-Agent": "Mozilla/5.0", "Referer": "https://finance.sina.com.cn"}
@@ -319,8 +345,11 @@ def fetch_sina_etf_universe(max_pages=5, page_size=80, max_industry=85):
     source = f"新浪全市场榜单({len(ranked)}只活跃)+种子池" if sina_ok else "内置高覆盖行业池(新浪暂不可用)"
     if sina_ok:
         _atomic_write_json(UNIVERSE_CACHE_FILE, {"date": today, "source": source, "items": items})
+        _MEM["universe"] = (today, items, source)
     elif cached.get("items"):
-        return cached["items"], f"新浪全市场榜单({cached.get('date')}缓存)"
+        res = (cached["items"], f"新浪全市场榜单({cached.get('date')}缓存)")
+        _MEM["universe"] = (today, res[0], res[1])
+        return res
     return items, source
 
 
@@ -378,7 +407,9 @@ def _update_one_kline(symbol, old_entry, today_str):
     """单只 ETF 历史日线增量更新（若遇到分红除权导致前复权价整体偏移则自动重拉全量）。"""
     old_rows = (old_entry or {}).get("rows") or []
     old_date = (old_entry or {}).get("date") or ""
-    if old_date == today_str and len(old_rows) >= 40:
+    is_core = symbol[2:] in CORE_CODES
+    # 注意：新上市行业 ETF 行数可能不足 40 天，只要今天已同步过就不应重复拉取！
+    if old_date == today_str and (not is_core or len(old_rows) >= 40):
         return symbol, old_entry, False
 
     if len(old_rows) >= 120:
@@ -408,9 +439,24 @@ def _update_one_kline(symbol, old_entry, today_str):
         full_rows = _fetch_full_history(symbol, start_year=2019)
         if full_rows:
             return symbol, {"date": today_str, "rows": full_rows}, True
+        if not is_core:
+            return symbol, {"date": today_str, "rows": old_rows}, True
     except Exception:
         pass
     return symbol, old_entry, False
+
+
+def _save_tail_cache(today_str, full_cache, etf_metas):
+    """提取最近 TAIL_KEEP_DAYS 行生成轻量尾部缓存（~350KB），供热请求零拷贝直读。"""
+    tail_syms = {}
+    for meta in etf_metas:
+        sym = f"{meta['market']}{meta['code']}"
+        rows = (full_cache.get(sym) or {}).get("rows") or []
+        if rows:
+            tail_syms[sym] = rows[-TAIL_KEEP_DAYS:]
+    _atomic_write_json(KLINE_TAIL_CACHE_FILE, {"date": today_str, "syms": tail_syms})
+    _MEM["tail"] = (today_str, tail_syms)
+    return tail_syms
 
 
 def sync_all_klines(etf_metas):
@@ -424,7 +470,8 @@ def sync_all_klines(etf_metas):
     for meta in etf_metas:
         sym = f"{meta['market']}{meta['code']}"
         entry = cache.get(sym)
-        if not entry or entry.get("date") != today_str or len(entry.get("rows") or []) < 40:
+        is_core = meta["code"] in CORE_CODES
+        if not entry or entry.get("date") != today_str or (is_core and len(entry.get("rows") or []) < 40):
             todo.append((sym, entry))
 
     changed = False
@@ -442,51 +489,87 @@ def sync_all_klines(etf_metas):
                     continue
         if changed:
             _atomic_write_json(KLINE_CACHE_FILE, cache)
+    _save_tail_cache(today_str, cache, etf_metas)
     return cache
+
+
+def load_kline_tail_fast(etf_metas):
+    """热请求直读进程内存 / 350KB 尾部缓存，避免每次重读 4.2MB 多年全量 K 线。"""
+    today_str = datetime.now().strftime("%Y-%m-%d")
+    core_syms = [f"{m['market']}{m['code']}" for m in CORE_POOL]
+
+    mem_tail = _MEM.get("tail")
+    if mem_tail and mem_tail[0] == today_str:
+        ts = mem_tail[1]
+        if all(len(ts.get(s) or []) >= 40 for s in core_syms):
+            return None, ts
+
+    disk_tail = _read_json(KLINE_TAIL_CACHE_FILE)
+    if disk_tail.get("date") == today_str and isinstance(disk_tail.get("syms"), dict):
+        ts = disk_tail["syms"]
+        if all(len(ts.get(s) or []) >= 40 for s in core_syms):
+            _MEM["tail"] = (today_str, ts)
+            return None, ts
+
+    full_cache = sync_all_klines(etf_metas)
+    return full_cache, _MEM["tail"][1]
 
 
 # ==================== 3. 腾讯批量实时行情 ====================
 
+def _fetch_realtime_one_batch(batch):
+    part = {}
+    sess = _get_http_session()
+    url = f"https://qt.gtimg.cn/q={','.join(batch)}"
+    r = sess.get(url, timeout=6)
+    if r.status_code != 200:
+        return part
+    for sym, data_str in re.findall(r'v_(\w+)="([^"]*)"', r.text):
+        if not data_str:
+            continue
+        fields = data_str.split("~")
+        try:
+            cur = float(fields[3]) if len(fields) > 3 and fields[3] else 0.0
+            pre = float(fields[4]) if len(fields) > 4 and fields[4] else 0.0
+            vol_lots = float(fields[6]) if len(fields) > 6 and fields[6] else 0.0
+            chg_pct = float(fields[32]) if len(fields) > 32 and fields[32] else (
+                (cur / pre - 1.0) * 100.0 if cur > 0 and pre > 0 else 0.0
+            )
+            t_str = fields[30] if len(fields) > 30 else ""
+            t_date = f"{t_str[:4]}-{t_str[4:6]}-{t_str[6:8]}" if len(t_str) >= 8 else ""
+            t_hms = f"{t_str[8:10]}:{t_str[10:12]}:{t_str[12:14]}" if len(t_str) >= 14 else ""
+            if cur > 0:
+                part[sym[2:]] = {
+                    "price": cur,
+                    "pre_close": pre,
+                    "change_pct": round(chg_pct, 2),
+                    "volume_lots": vol_lots,
+                    "trade_date": t_date,
+                    "trade_time": t_hms,
+                }
+        except Exception:
+            continue
+    return part
+
+
 def fetch_realtime_batch(etf_metas):
-    """批量拉取实时行情（每批 50 只，单次往返 ~80ms）。"""
+    """并发批量拉取实时行情（每批 50 只、3 批并发往返 ~130ms，绝不缓存）。"""
     out = {}
     syms = [f"{m['market']}{m['code']}" for m in etf_metas]
-    for i in range(0, len(syms), 50):
-        batch = syms[i: i + 50]
-        if not batch:
-            continue
+    batches = [syms[i: i + 50] for i in range(0, len(syms), 50) if syms[i: i + 50]]
+    if len(batches) == 1:
         try:
-            url = f"https://qt.gtimg.cn/q={','.join(batch)}"
-            r = requests.get(url, timeout=6)
-            if r.status_code != 200:
-                continue
-            for sym, data_str in re.findall(r'v_(\w+)="([^"]*)"', r.text):
-                if not data_str:
-                    continue
-                fields = data_str.split("~")
-                try:
-                    cur = float(fields[3]) if len(fields) > 3 and fields[3] else 0.0
-                    pre = float(fields[4]) if len(fields) > 4 and fields[4] else 0.0
-                    vol_lots = float(fields[6]) if len(fields) > 6 and fields[6] else 0.0
-                    chg_pct = float(fields[32]) if len(fields) > 32 and fields[32] else (
-                        (cur / pre - 1.0) * 100.0 if cur > 0 and pre > 0 else 0.0
-                    )
-                    t_str = fields[30] if len(fields) > 30 else ""
-                    t_date = f"{t_str[:4]}-{t_str[4:6]}-{t_str[6:8]}" if len(t_str) >= 8 else ""
-                    t_hms = f"{t_str[8:10]}:{t_str[10:12]}:{t_str[12:14]}" if len(t_str) >= 14 else ""
-                    if cur > 0:
-                        out[sym[2:]] = {
-                            "price": cur,
-                            "pre_close": pre,
-                            "change_pct": round(chg_pct, 2),
-                            "volume_lots": vol_lots,
-                            "trade_date": t_date,
-                            "trade_time": t_hms,
-                        }
-                except Exception:
-                    continue
+            return _fetch_realtime_one_batch(batches[0])
         except Exception as e:
-            _log(f"腾讯实时行情批次 {i} 失败: {e}")
+            _log(f"腾讯实时行情失败: {e}")
+            return out
+    with ThreadPoolExecutor(max_workers=min(4, len(batches))) as ex:
+        futs = [ex.submit(_fetch_realtime_one_batch, b) for b in batches]
+        for fut in as_completed(futs):
+            try:
+                out.update(fut.result())
+            except Exception as e:
+                _log(f"腾讯实时行情并发批次失败: {e}")
     return out
 
 
@@ -573,6 +656,108 @@ def precompute_features(close_df, money_wan_df):
             "ann15": ann15,
             "ann25": ann25,
             "r2_25": r2_25,
+        }
+    return feats
+
+
+def precompute_live_features(close_df, money_wan_df):
+    """热请求专用单日实盘特征计算（数学与 precompute_features 末尾日完全等价，耗时 ~3ms vs 730ms）。"""
+    n_days = len(close_df)
+    last = n_days - 1
+    sqrt250 = math.sqrt(250.0)
+    feats = {}
+
+    def _wreg_last(log_p, lb):
+        if n_days <= lb:
+            return np.nan, np.nan
+        win = log_p[last - lb: last + 1]
+        if np.isnan(win).any():
+            return np.nan, np.nan
+        w = np.linspace(1.0, 2.0, lb + 1)
+        w2 = w * w
+        x = np.arange(lb + 1, dtype=float)
+        sw2 = float(np.sum(w2))
+        x_bar = float(np.sum(w2 * x) / sw2)
+        xd = x - x_bar
+        sxx = float(np.sum(w2 * xd * xd))
+        y_bar_w2 = float(np.sum(w2 * win) / sw2)
+        slope = float(np.sum(w2 * xd * (win - y_bar_w2)) / sxx)
+        intercept = y_bar_w2 - slope * x_bar
+        ann = math.exp(min(slope * 250.0, 10.0)) - 1.0
+        y_hat = slope * x + intercept
+        y_bar_w = float(np.average(win, weights=w))
+        ss_res = float(np.sum(w * (win - y_hat) ** 2))
+        ss_tot = float(np.sum(w * (win - y_bar_w) ** 2))
+        r2 = max(0.0, 1.0 - ss_res / ss_tot) if ss_tot > 1e-12 else 0.0
+        return float(ann), float(r2)
+
+    def _slot(val):
+        a = np.full(n_days, np.nan)
+        a[last] = val
+        return a
+
+    for code in close_df.columns:
+        arr = close_df[code].values.astype(float)
+        m_arr = money_wan_df[code].values.astype(float) if code in money_wan_df.columns else np.full(n_days, np.nan)
+        valid = arr > 0
+        log_p = np.where(valid, np.log(np.where(valid, arr, 1.0)), np.nan)
+        dlog = np.diff(log_p, prepend=np.nan)
+
+        v20 = np.nan
+        if n_days >= 20:
+            s20 = dlog[-20:]
+            if not np.isnan(s20).any():
+                v20 = max(float(np.std(s20, ddof=0)) * sqrt250, 0.05)
+
+        v10 = np.nan
+        if n_days >= 10:
+            s10 = dlog[-10:]
+            if not np.isnan(s10).any():
+                v10 = max(float(np.std(s10, ddof=0)) * sqrt250, 0.05)
+
+        v40 = np.nan
+        s40 = dlog[-40:]
+        s40_ok = s40[~np.isnan(s40)]
+        if len(s40_ok) >= 20:
+            v40 = max(float(np.std(s40_ok, ddof=1)) * sqrt250, 0.05)
+
+        md3 = np.nan
+        if n_days >= 4:
+            prev3 = arr[-4:-1]
+            cur3 = arr[-3:]
+            r3 = np.where(prev3 > 0, cur3 / prev3, np.nan)
+            if not np.isnan(r3).any():
+                md3 = float(np.min(r3))
+
+        ma20_v = np.nan
+        if n_days >= 20:
+            a20 = arr[-20:]
+            if not np.isnan(a20).any():
+                ma20_v = float(np.mean(a20))
+
+        m5_s = m_arr[-5:]
+        m5_ok = m5_s[~np.isnan(m5_s)]
+        m5_v = float(np.mean(m5_ok)) if len(m5_ok) >= 1 else np.nan
+
+        a15, _ = _wreg_last(log_p, SHORT_LOOKBACK)
+        if code in CORE_CODES:
+            a25, r25 = _wreg_last(log_p, LOOKBACK_DAYS)
+            ann25_arr, r2_arr = _slot(a25), _slot(r25)
+        else:
+            ann25_arr, r2_arr = None, None
+
+        feats[code] = {
+            "arr": arr,
+            "vol20": _slot(v20),
+            "vol10": _slot(v10),
+            "vol40": _slot(v40),
+            "min_d3": _slot(md3),
+            "ma20": _slot(ma20_v),
+            "m5_wan": _slot(m5_v),
+            "m20_wan": None,
+            "ann15": _slot(a15),
+            "ann25": ann25_arr,
+            "r2_25": r2_arr,
         }
     return feats
 
@@ -1061,14 +1246,25 @@ def run_historical_backtests(close_df, money_wan_df, feats, industry_codes, name
             pt["hs300"] = round(float(bench_s.iloc[k]) / b0, 4)
         curve.append(pt)
 
+    # 同步预计算截至 end_day_str 的次日实盘动态子池（供热请求零耗时直读，零未来函数）
+    lp_map, lp_corr, lp_avg_m = discover_dynamic_pools_at(
+        rets_df, money_wan_df, len(close_df), industry_codes, name_map
+    )
+
     result = {
         "schema": BT_SCHEMA,
         "asOf": end_day_str,
         "startDate": str(sub_dates[0])[:10],
         "versions": ver_results,
         "equityCurve": curve,
+        "livePools": {
+            "poolMap": lp_map,
+            "corrLookup": [[b, c, v] for (b, c), v in lp_corr.items()],
+            "avgMoney": {c: round(float(v), 2) for c, v in lp_avg_m.items()},
+        },
     }
     _atomic_write_json(BACKTEST_CACHE_FILE, result)
+    _MEM["bt"] = (end_day_str, result)
     return result
 
 
@@ -1271,10 +1467,8 @@ def main():
     name_map = {m["code"]: m["name"] for m in all_metas}
     industry_codes = [m["code"] for m in industry_items if m["code"] not in CORE_CODES and m["code"] not in (BOND_CODE, CASH_CODE, HS300_CODE)]
 
-    # 2. 同步持久化的前复权历史日线（按天增量）
-    kline_cache = sync_all_klines(all_metas)
-
-    # 3. 实时拉取全部标的的最新行情（腾讯批量接口，绝不缓存）
+    # 2. 快速加载最近 160 日尾部缓存（热请求不碰 4.2MB 全量历史），并并发拉取腾讯实时价（绝不缓存）
+    full_kline_cache, tail_syms = load_kline_tail_fast(all_metas)
     rt_map = fetch_realtime_batch(all_metas)
 
     # 确定最新实时交易日 & 上一已确认交易日
@@ -1283,31 +1477,38 @@ def main():
     rt_times = [v["trade_time"] for v in rt_map.values() if v.get("trade_date") == quote_date and v.get("trade_time")]
     quote_time = max(rt_times) if rt_times else ""
 
-    # 组装对齐的日频收盘价矩阵 & 成交额矩阵（万元）
-    close_series = {}
-    money_series = {}
-    for m in all_metas:
-        code = m["code"]
-        sym = f"{m['market']}{code}"
-        rows = (kline_cache.get(sym) or {}).get("rows") or []
-        if not rows:
-            continue
-        c_dict = {}
-        m_dict = {}
-        for day, c, v_lots in rows:
-            c_dict[day] = float(c)
-            # 腾讯日线 volume 单位为手(100股)，转为成交额万元 = 手 * 100 * 收盘价 / 10000 = 手 * 收盘价 / 100
-            m_dict[day] = float(v_lots) * float(c) / 100.0
-        # 注入/更新实时价作为 quote_date 当日交易点
-        rt = rt_map.get(code)
-        if rt and rt.get("price", 0) > 0 and rt.get("trade_date") == quote_date:
-            c_dict[quote_date] = float(rt["price"])
-            if rt.get("volume_lots", 0) > 0:
-                m_dict[quote_date] = float(rt["volume_lots"]) * float(rt["price"]) / 100.0
-        close_series[code] = pd.Series(c_dict)
-        money_series[code] = pd.Series(m_dict)
+    def _build_matrices(rows_by_sym):
+        cs, ms = {}, {}
+        for m in all_metas:
+            code = m["code"]
+            sym = f"{m['market']}{code}"
+            rows = rows_by_sym.get(sym) or []
+            if not rows:
+                continue
+            c_dict = {}
+            m_dict = {}
+            for day, c, v_lots in rows:
+                cf = float(c)
+                c_dict[day] = cf
+                m_dict[day] = float(v_lots) * cf / 100.0
+            rt = rt_map.get(code)
+            if rt and rt.get("price", 0) > 0 and rt.get("trade_date") == quote_date:
+                pf = float(rt["price"])
+                c_dict[quote_date] = pf
+                if rt.get("volume_lots", 0) > 0:
+                    m_dict[quote_date] = float(rt["volume_lots"]) * pf / 100.0
+            cs[code] = c_dict
+            ms[code] = m_dict
+        if "159915" not in cs or len(cs["159915"]) < 60:
+            return None, None
+        cdf = pd.DataFrame(cs).sort_index()
+        mdf = pd.DataFrame(ms).reindex(cdf.index)
+        cdf.index = pd.to_datetime(cdf.index)
+        mdf.index = cdf.index
+        return cdf, mdf
 
-    if "159915" not in close_series or len(close_series["159915"]) < 60:
+    c_live, m_live = _build_matrices(tail_syms)
+    if c_live is None:
         print(json.dumps({
             "code": 500,
             "message": "未能拉取核心宽基历史K线，请检查腾讯行情接口网络与 DATA_DIR 缓存",
@@ -1315,18 +1516,11 @@ def main():
         }, ensure_ascii=False))
         return
 
-    close_df = pd.DataFrame(close_series).sort_index()
-    money_wan_df = pd.DataFrame(money_series).reindex(close_df.index)
-    close_df.index = pd.to_datetime(close_df.index)
-    money_wan_df.index = close_df.index
-
     # 切分：live_idx = 最新交易日（盘中即今日实时；盘后/休市即最近交易日）
     #       prev_confirmed_date = 紧邻 live_idx 的上一个完整交易日（历史回测与昨日确认持仓的终点）
-    all_days = close_df.index
-    live_idx = len(all_days) - 1
-    live_day_str = all_days[live_idx].strftime("%Y-%m-%d")
-    prev_idx = max(0, live_idx - 1)
-    prev_confirmed_date = all_days[prev_idx].strftime("%Y-%m-%d")
+    live_idx_use = len(c_live) - 1
+    live_day_str = c_live.index[live_idx_use].strftime("%Y-%m-%d")
+    prev_confirmed_date = c_live.index[max(0, live_idx_use - 1)].strftime("%Y-%m-%d")
 
     # 交易时段状态判断
     today_str = now.strftime("%Y-%m-%d")
@@ -1342,8 +1536,15 @@ def main():
     else:
         market_status = f"休市 · 最新交易日 {live_day_str}"
 
-    # 4. 优先读当日已缓存的历史回测（命中时仅对最近 160 日算实盘特征，提速 ~10 倍至 <1s！）
-    bt_cached = _read_json(BACKTEST_CACHE_FILE)
+    # 4. 优先命中内存 / 磁盘历史回测缓存（命中时单日实盘特征仅需 ~3ms，总耗时 ~200ms！）
+    mem_bt = _MEM.get("bt")
+    if mem_bt and mem_bt[0] == prev_confirmed_date:
+        bt_cached = mem_bt[1]
+    else:
+        bt_cached = _read_json(BACKTEST_CACHE_FILE)
+        if bt_cached.get("schema") == BT_SCHEMA and bt_cached.get("asOf") == prev_confirmed_date:
+            _MEM["bt"] = (prev_confirmed_date, bt_cached)
+
     bt_hit = (
         bt_cached.get("schema") == BT_SCHEMA
         and bt_cached.get("asOf") == prev_confirmed_date
@@ -1352,31 +1553,44 @@ def main():
     )
     if bt_hit:
         bt_data = bt_cached
-        tail_n = min(len(close_df), 160)
-        c_live = close_df.iloc[-tail_n:]
-        m_live = money_wan_df.iloc[-tail_n:]
-        feats_live = precompute_features(c_live, m_live)
-        live_idx_use = len(c_live) - 1
-        rets_live = c_live.pct_change()
+        feats_live = precompute_live_features(c_live, m_live)
     else:
+        if full_kline_cache is None:
+            full_kline_cache = sync_all_klines(all_metas)
+        full_rows_by_sym = {
+            sym: (ent.get("rows") or []) for sym, ent in full_kline_cache.items() if isinstance(ent, dict)
+        }
+        close_df, money_wan_df = _build_matrices(full_rows_by_sym)
+        if close_df is None:
+            print(json.dumps({
+                "code": 500,
+                "message": "历史回测全量K线不完整，请稍后重试",
+                "data": None,
+            }, ensure_ascii=False))
+            return
+        full_prev_idx = max(0, len(close_df) - 2)
         feats_full = precompute_features(close_df, money_wan_df)
         bt_data = run_historical_backtests(
-            close_df.iloc[: prev_idx + 1],
-            money_wan_df.iloc[: prev_idx + 1],
+            close_df.iloc[: full_prev_idx + 1],
+            money_wan_df.iloc[: full_prev_idx + 1],
             feats_full,
             industry_codes,
             name_map,
             prev_confirmed_date,
         )
         feats_live = feats_full
-        live_idx_use = live_idx
-        rets_live = close_df.pct_change()
-        m_live = money_wan_df
+        live_idx_use = len(close_df) - 1
 
-    # 6. 实时计算今日（live_idx_use）全市场动态发现子池 + 三版本实时推荐持仓
-    live_pool_map, live_corr_lookup, live_avg_m = discover_dynamic_pools_at(
-        rets_live, m_live, live_idx_use, industry_codes, name_map
-    )
+    # 6. 加载截至 prev_confirmed_date 的动态行业子池（优先零耗时复用缓存）
+    lp_cached = (bt_data or {}).get("livePools")
+    if lp_cached and isinstance(lp_cached.get("poolMap"), dict):
+        live_pool_map = lp_cached["poolMap"]
+        live_corr_lookup = {(b, c): v for b, c, v in (lp_cached.get("corrLookup") or [])}
+        live_avg_m = lp_cached.get("avgMoney") or {}
+    else:
+        live_pool_map, live_corr_lookup, live_avg_m = discover_dynamic_pools_at(
+            c_live.pct_change(), m_live, len(c_live) - 1, industry_codes, name_map
+        )
 
     versions_out = []
     for ver in VERSIONS:

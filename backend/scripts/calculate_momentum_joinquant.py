@@ -11,6 +11,8 @@ import os
 import requests
 import re
 import time
+import types
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 
 # 配置文件路径
@@ -22,28 +24,35 @@ CONFIG_FILE = os.path.join(DATA_DIR, 'etf_config.json')
 # 历史数据缓存文件
 HISTORY_CACHE_FILE = os.path.join(DATA_DIR, 'history_cache.json')
 
-_REALTIME_PREFETCH = {}
+# 常驻 worker 进程内轻量缓存：复用 HTTP 连接池 + 当日历史 K 线缓存（实时价每次现拉绝不缓存）
+_MEM_MOD = sys.modules.setdefault(
+    '_momentum_jq_mem_cache_mod', types.ModuleType('_momentum_jq_mem_cache_mod')
+)
+_MEM = _MEM_MOD.__dict__
 
-# K线接口熔断：proxy.finance.qq.com 在部分网络下不可达（但 qt.gtimg.cn 通），
-# 不通时每只都要等满超时，10 只就是 100 多秒。连续失败 2 只就熔断 5 分钟，
-# 期间直接用本地旧缓存，等下一次请求再探一次。
-_KLINE_NET_FAILS = 0
-_KLINE_NET_DEAD_UNTIL = 0.0
-_KLINE_TIMEOUT = 8
+_REALTIME_PREFETCH = {}
+_KLINE_TIMEOUT = 6
+
+
+def _get_session():
+    sess = _MEM.get('session')
+    if sess is None:
+        sess = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=32)
+        sess.mount('http://', adapter)
+        sess.mount('https://', adapter)
+        _MEM['session'] = sess
+    return sess
 
 
 def prefetch_realtime(codes):
-    """批量预取实时行情，一次请求拿回所有标的。
-
-    原来每只 ETF 单独请求一次，10 只就是 10 次串行往返（本地 1.3s，线上更久）。
-    腾讯支持 q=sh512890,sz159915,... 批量查询，一次即可。
-    """
+    """批量预取实时行情，一次请求拿回所有标的（复用长连接，绝不缓存）。"""
     global _REALTIME_PREFETCH
     if not codes:
-        return
+        return {}
     try:
         syms = ','.join(f"{m}{c}" for m, c in codes)
-        response = requests.get(f"https://qt.gtimg.cn/q={syms}", timeout=6)
+        response = _get_session().get(f"https://qt.gtimg.cn/q={syms}", timeout=5)
         content = response.text
         cache = {}
         for sym, data_str in re.findall(r'v_(\w+)="([^"]*)"', content):
@@ -63,9 +72,11 @@ def prefetch_realtime(codes):
                 continue
         _REALTIME_PREFETCH = cache
         print(f"批量预取实时行情: {len(cache)}/{len(codes)} 只", file=sys.stderr)
+        return cache
     except Exception as e:
         print(f"批量预取实时行情失败: {e}", file=sys.stderr)
         _REALTIME_PREFETCH = {}
+        return {}
 
 
 def get_realtime_price(market, code):
@@ -104,11 +115,17 @@ def get_realtime_price(market, code):
         return None, None, None, None, None
 
 def load_history_cache():
-    """加载历史数据缓存（损坏时不再静默吞掉）"""
+    """加载历史数据缓存（优先命中进程内 mtime 校验缓存，避免每请求重读磁盘 11 次）。"""
     try:
         if os.path.exists(HISTORY_CACHE_FILE):
+            mtime = os.path.getmtime(HISTORY_CACHE_FILE)
+            mem = _MEM.get('history_cache')
+            if mem and mem[0] == mtime:
+                return mem[1]
             with open(HISTORY_CACHE_FILE, 'r', encoding='utf-8') as f:
-                return json.load(f)
+                data = json.load(f)
+            _MEM['history_cache'] = (mtime, data)
+            return data
     except Exception as e:
         # 原来这里是裸 except: pass。文件被写坏时缓存全部静默消失，
         # 所有 K 线被迫重拉，表现是"某天突然整个策略打不开"，且没有任何线索。
@@ -117,18 +134,13 @@ def load_history_cache():
     return {}
 
 def save_history_cache(cache):
-    """保存历史数据缓存（原子写）。
-
-    原来是直接 open('w') 覆盖写。本脚本跑在常驻 worker 池的**多个进程**里，
-    并发落盘一旦交错，history_cache.json 就是半截 JSON；下次 load 被 except
-    吞掉返回 {}，全部缓存静默作废、所有 K 线被迫重拉——撞上数据源限流就整页 500。
-    改成先写 pid 专属临时文件再 os.replace（同文件系统内是原子的）。
-    """
+    """保存历史数据缓存（原子写并同步刷新进程内缓存）。"""
     try:
         tmp = f'{HISTORY_CACHE_FILE}.tmp.{os.getpid()}'
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(cache, f, ensure_ascii=False)
         os.replace(tmp, HISTORY_CACHE_FILE)
+        _MEM['history_cache'] = (os.path.getmtime(HISTORY_CACHE_FILE), cache)
     except Exception as e:
         print(f"保存历史缓存失败: {e}", file=sys.stderr)
 
@@ -139,48 +151,23 @@ def _rows_of(data, days):
             for it in data[-days:]]
 
 
-def get_historical_prices(market, code, days=30):
-    """获取历史K线数据（按天缓存 + 旧缓存兜底）。
-
-    缓存策略：
-      1. 当天已拉过 → 直接用（省一次往返）
-      2. 否则联网拉腾讯，成功就写缓存
-      3. **联网失败时退回上一次成功拉到的缓存**（不管它是哪天）
-
-    第 3 条是关键：周末、节假日、数据源临时限流时，K 线历史并不会变，
-    拿两三天前的缓存算动量完全成立。原实现失败就直接 return []，
-    十只标的全空 → 接口只剩一句「未能获取ETF策略数据」，
-    2026-11-08（周日）整页打不开就是这么来的。
-    """
-    today = datetime.now().strftime('%Y-%m-%d')
-    cache_key = f"{market}_{code}"
-
-    cache = load_history_cache()
-    cached = cache.get(cache_key) or {}
-    cached_rows = cached.get('data') or []
-    cached_date = cached.get('date') or ''
-
-    if cached_date == today and len(cached_rows) >= days:
-        print(f"使用缓存的历史数据: {code}", file=sys.stderr)
-        return _rows_of(cached_rows, days)
-
-    global _KLINE_NET_FAILS, _KLINE_NET_DEAD_UNTIL
-    if (_KLINE_NET_DEAD_UNTIL and time.time() < _KLINE_NET_DEAD_UNTIL
-            and len(cached_rows) >= days):
-        return _rows_of(cached_rows, days)
+def _fetch_one_kline(market, code, days, today, cached_rows, cached_date):
+    """单只 ETF 历史 K 线抓取（供并发调度；失败时自动用旧缓存兜底）。"""
+    dead_until = _MEM.get('kline_dead_until', 0.0)
+    if dead_until and time.time() < dead_until and len(cached_rows) >= days:
+        return None, _rows_of(cached_rows, days)
 
     symbol = f"{market}{code}"
     url = (f"http://proxy.finance.qq.com/ifzqgtimg/appstock/app/fqkline/get"
            f"?param={symbol},day,,,{days + 30},qfq")
     err = ''
     try:
-        response = requests.get(url, timeout=_KLINE_TIMEOUT)
+        response = _get_session().get(url, timeout=_KLINE_TIMEOUT)
         if response.status_code != 200:
             err = f'HTTP {response.status_code}'
         else:
             result = response.json()
             node = (result.get('data') or {}).get(symbol) or {}
-            # 部分 ETF（如新上市）没有前复权数据，降级用不复权
             klines = node.get('qfqday') or node.get('day') or []
             if not klines:
                 err = '返回数据为空'
@@ -188,70 +175,152 @@ def get_historical_prices(market, code, days=30):
                 data = [{'day': k[0], 'close': k[2], 'high': k[3],
                          'low': k[4], 'open': k[1], 'volume': k[5]}
                         for k in klines]
-                cache[cache_key] = {'date': today, 'data': data}
-                save_history_cache(cache)
-                _KLINE_NET_FAILS = 0
-                return _rows_of(data, days)
+                _MEM['kline_fails'] = 0
+                return {'date': today, 'data': data}, _rows_of(data, days)
     except Exception as e:
         err = f'{type(e).__name__}: {e}'
 
-    _KLINE_NET_FAILS += 1
-    if _KLINE_NET_FAILS >= 2:
-        _KLINE_NET_DEAD_UNTIL = time.time() + 300
-        print(f"⚠ K线接口连续失败 {_KLINE_NET_FAILS} 次，熔断 5 分钟，"
-              f"期间只用本地缓存", file=sys.stderr)
+    fails = _MEM.get('kline_fails', 0) + 1
+    _MEM['kline_fails'] = fails
+    if fails >= 2:
+        _MEM['kline_dead_until'] = time.time() + 300
+        print(f"⚠ K线接口连续失败 {fails} 次，熔断 5 分钟，期间只用本地缓存", file=sys.stderr)
 
     if len(cached_rows) >= days:
-        print(f"⚠ {code} 拉取失败（{err}），用 {cached_date} 的旧缓存兜底"
-              f"（{len(cached_rows)} 条）", file=sys.stderr)
-        return _rows_of(cached_rows, days)
+        print(f"⚠ {code} 拉取失败（{err}），用 {cached_date} 的旧缓存兜底（{len(cached_rows)} 条）", file=sys.stderr)
+        return None, _rows_of(cached_rows, days)
 
     print(f"获取历史数据失败 {code}: {err}", file=sys.stderr)
-    return []
+    return None, []
+
+
+def get_historical_prices(market, code, days=30, cache=None, auto_save=True):
+    """获取历史K线数据（按天缓存 + 旧缓存兜底）。"""
+    today = datetime.now().strftime('%Y-%m-%d')
+    cache_key = f"{market}_{code}"
+
+    if cache is None:
+        cache = load_history_cache()
+    cached = cache.get(cache_key) or {}
+    cached_rows = cached.get('data') or []
+    cached_date = cached.get('date') or ''
+
+    if cached_date == today and len(cached_rows) >= days:
+        return _rows_of(cached_rows, days)
+
+    new_entry, rows = _fetch_one_kline(market, code, days, today, cached_rows, cached_date)
+    if new_entry is not None:
+        cache[cache_key] = new_entry
+        if auto_save:
+            save_history_cache(cache)
+    return rows
 
 
 def load_config():
-    """加载ETF配置和基金数据"""
-    # 统一从持久卷（DATA_DIR）读配置：以后直接改卷里的 etf_config.json 就生效。
-    # 早期版本读的是镜像内的 /app/etf_config.json，和页面管理写入的那份是两个文件，
-    # 改了一份另一份不跟随，很容易出现"改了配置没反应"。
+    """加载ETF配置和基金数据（全并发预取实时价 + 缺失历史K线 + 场外基金估值，单次读写缓存）。"""
+    today_str = datetime.now().strftime('%Y-%m-%d')
     config_path = CONFIG_FILE
     if not os.path.exists(config_path):
         script_dir = os.path.dirname(os.path.abspath(__file__))
         config_path = os.path.join(script_dir, '..', 'etf_config.json')
-    with open(config_path, 'r') as f:
+    with open(config_path, 'r', encoding='utf-8') as f:
         config = json.load(f)
 
+    # 一次读入历史缓存（命中进程内存时 0ms）
+    cache = load_history_cache()
+    cache_dirty = False
+
+    # 将全部需要联网的任务放入同一个线程池一次性并发发出：
+    #   1) 腾讯批量实时行情（10只一次请求）
+    #   2) 天天基金实时估值（023350）
+    #   3) 当天尚未缓存的 ETF 历史 K 线（热态时为 0 个，冷态/跨天时 10 只并行）
+    #   4) 当天尚未缓存的基金历史净值（热态时为 0 个，冷态时仅拉最新 1 页）
+    hist_results = {}
+    need_hist = []
+    for item in config:
+        code, market = item['code'], item['market']
+        ck = f"{market}_{code}"
+        ent = cache.get(ck) or {}
+        c_rows = ent.get('data') or []
+        if ent.get('date') == today_str and len(c_rows) >= 35:
+            hist_results[code] = _rows_of(c_rows, 35)
+        else:
+            need_hist.append((market, code, ck, c_rows, ent.get('date') or ''))
+
+    fund_ck = f'fund_{FUND_CODE}'
+    fund_ent = cache.get(fund_ck) or {}
+    fund_cached_rows = fund_ent.get('data') or []
+    need_fund_nav = not (fund_ent.get('date') == today_str and len(fund_cached_rows) >= 35)
+    fund_data = (
+        [{'day': d['day'], 'close': float(d['close']), 'high': float(d['close']), 'low': float(d['close'])}
+         for d in fund_cached_rows[-35:]]
+        if not need_fund_nav else []
+    )
+
+    max_w = min(14, 2 + len(need_hist) + (1 if need_fund_nav else 0))
+    with ThreadPoolExecutor(max_workers=max_w) as ex:
+        fut_rt = ex.submit(prefetch_realtime, [(it['market'], it['code']) for it in config])
+        fut_fund_rt = ex.submit(get_fund_realtime)
+        fut_hists = {
+            ex.submit(_fetch_one_kline, mkt, c, 35, today_str, cr, cd): (c, ck)
+            for mkt, c, ck, cr, cd in need_hist
+        }
+        fut_fund_nav = (
+            ex.submit(_fetch_fund_nav_fresh, 35, today_str, fund_cached_rows)
+            if need_fund_nav else None
+        )
+
+        fut_rt.result()
+        fund_current, fund_pct = fut_fund_rt.result()
+
+        for fut, (c, ck) in fut_hists.items():
+            try:
+                new_ent, rows = fut.result()
+                hist_results[c] = rows
+                if new_ent is not None:
+                    cache[ck] = new_ent
+                    cache_dirty = True
+            except Exception as e:
+                print(f"并发拉取 {c} 历史失败: {e}", file=sys.stderr)
+                hist_results[c] = []
+
+        if fut_fund_nav is not None:
+            try:
+                new_fund_ent, fund_data = fut_fund_nav.result()
+                if new_fund_ent is not None:
+                    cache[fund_ck] = new_fund_ent
+                    cache_dirty = True
+            except Exception as e:
+                print(f"并发拉取基金 {FUND_CODE} 失败: {e}", file=sys.stderr)
+
+    if cache_dirty:
+        save_history_cache(cache)
+
     etfs = {}
-
-    # 批量预取实时行情：一次请求拿回所有标的，
-    # 避免下面循环里逐只串行请求（10 只就是 10 次网络往返）
-    prefetch_realtime([(it['market'], it['code']) for it in config])
-
+    last_trade_date = today_str
     for item in config:
         code = item['code']
         market = item['market']
         name = item['name']
-        data = get_historical_prices(market, code, 35)
+        data = hist_results.get(code) or []
         if not data:
             continue
         current_price, today_pct, today_high, today_low, trade_date = get_realtime_price(market, code)
+        if trade_date:
+            last_trade_date = trade_date
         # 仅当腾讯API日期与K线最新日期一致时（即当天有交易数据），才更新实时数据
         if current_price and trade_date and data[-1]['day'] == trade_date:
-            # K线已有今日数据，更新收盘价
             data[-1] = {'day': data[-1]['day'], 'close': current_price, 'high': today_high or data[-1]['high'], 'low': today_low or data[-1]['low']}
         elif current_price and trade_date and trade_date > data[-1]['day']:
-            # 腾讯日期比K线最新日期更新（如节后第一天），追加今日K线
             data.append({'day': trade_date, 'close': current_price, 'high': today_high or current_price, 'low': today_low or current_price})
         etfs[code] = {'code': code, 'name': name, 'data': data, 'today_pct': today_pct}
-    fund_data = get_fund_nav_data(35)
-    fund_current, fund_pct = get_fund_realtime()
+
     if fund_data:
         fund_trade_date = fund_data[-1]['day']
         if fund_current and fund_current > 0 and fund_trade_date == today_str:
             fund_data[-1] = {'day': fund_data[-1]['day'], 'close': fund_current, 'high': fund_current, 'low': fund_current}
-        elif fund_current and fund_current > 0 and fund_trade_date > today_str:
-            fund_data.append({'day': trade_date, 'close': fund_current, 'high': fund_current, 'low': fund_current})
+        elif fund_current and fund_current > 0 and today_str > fund_trade_date and last_trade_date == today_str:
+            fund_data.append({'day': today_str, 'close': fund_current, 'high': fund_current, 'low': fund_current})
         else:
             fund_pct = None
         etfs[FUND_CODE] = {'code': FUND_CODE, 'name': FUND_NAME, 'data': fund_data, 'today_pct': fund_pct}
@@ -261,59 +330,78 @@ def load_config():
 FUND_CODE = '023350'
 FUND_NAME = '诺安多策略混合C'
 
+
+def _fetch_fund_nav_fresh(days, today, fallback_rows):
+    """东财 lsjz 单页上限 20 条，仅并发拉取所需最新 2 页（40 条 ≥ 35 日），不再翻遍历史全部页。"""
+    try:
+        headers = {'User-Agent': 'Mozilla/5.0', 'Referer': 'https://fund.eastmoney.com/'}
+        sess = _get_session()
+        n_pages = max(2, (days + 19) // 20)
+
+        def _get_page(pg):
+            url = f'https://api.fund.eastmoney.com/f10/lsjz?fundCode={FUND_CODE}&pageIndex={pg}&pageSize=20'
+            r = sess.get(url, headers=headers, timeout=5)
+            return pg, (r.json().get('Data') or {}).get('LSJZList') or []
+
+        by_page = {}
+        with ThreadPoolExecutor(max_workers=min(4, n_pages)) as ex:
+            for pg, items in ex.map(_get_page, range(1, n_pages + 1)):
+                by_page[pg] = items
+
+        seen = set()
+        all_data = []
+        for pg in range(1, n_pages + 1):
+            for item in by_page.get(pg) or []:
+                day = item.get('FSRQ')
+                close = float(item['DWJZ'])
+                if day and close > 0 and day not in seen:
+                    seen.add(day)
+                    all_data.append({'day': day, 'close': close, 'high': close, 'low': close})
+        if all_data:
+            all_data.sort(key=lambda x: x['day'])
+            return (
+                {'date': today, 'data': all_data},
+                [{'day': d['day'], 'close': float(d['close']), 'high': float(d['close']), 'low': float(d['close'])}
+                 for d in all_data[-days:]],
+            )
+    except Exception as e:
+        print(f'基金{FUND_CODE}数据获取失败: {e}', file=sys.stderr)
+    if fallback_rows:
+        return None, [
+            {'day': d['day'], 'close': float(d['close']), 'high': float(d['close']), 'low': float(d['close'])}
+            for d in fallback_rows[-days:]
+        ]
+    return None, []
+
+
 def get_fund_nav_data(days=35):
-    """从天天基金获取基金净值数据（自动翻页获取全部）"""
+    """从天天基金获取基金净值数据（兼容外部单测调用）。"""
     today = datetime.now().strftime('%Y-%m-%d')
     cache_key = f'fund_{FUND_CODE}'
     cache = load_history_cache()
-    cached = cache.get(cache_key)
-    if cached and cached.get('date') == today:
-        return [{'day': d['day'], 'close': float(d['close']), 'high': float(d['close']), 'low': float(d['close'])} for d in cached['data'][-days:]]
-    try:
-        headers = {'User-Agent': 'Mozilla/5.0', 'Referer': 'https://fund.eastmoney.com/'}
-        s = requests.Session()
-        s.headers.update(headers)
-        s.get(f'https://fund.eastmoney.com/{FUND_CODE}.html', timeout=10)
-        # 翻页获取全部数据
-        all_data = []
-        page = 1
-        while True:
-            url = f'https://api.fund.eastmoney.com/f10/lsjz?fundCode={FUND_CODE}&pageIndex={page}&pageSize=100'
-            r = s.get(url, headers=headers, timeout=10)
-            result = r.json()
-            if not result.get('Data') or not result['Data'].get('LSJZList'):
-                break
-            items = result['Data']['LSJZList']
-            if not items:
-                break
-            for item in items:
-                close = float(item['DWJZ'])
-                if close > 0:
-                    all_data.append({'day': item['FSRQ'], 'close': close, 'high': close, 'low': close})
-            page += 1
-        if not all_data:
-            print(f'基金{FUND_CODE}数据获取失败', file=sys.stderr)
-            return []
-        all_data.reverse()
-        cache[cache_key] = {'date': today, 'data': all_data}
+    cached = cache.get(cache_key) or {}
+    c_rows = cached.get('data') or []
+    if cached.get('date') == today and len(c_rows) >= days:
+        return [{'day': d['day'], 'close': float(d['close']), 'high': float(d['close']), 'low': float(d['close'])} for d in c_rows[-days:]]
+    new_ent, rows = _fetch_fund_nav_fresh(days, today, c_rows)
+    if new_ent is not None:
+        cache[cache_key] = new_ent
         save_history_cache(cache)
-        return [{'day': d['day'], 'close': float(d['close']), 'high': float(d['close']), 'low': float(d['close'])} for d in all_data[-days:]]
-    except Exception as e:
-        print(f'基金{FUND_CODE}数据获取失败: {e}', file=sys.stderr)
-        return []
+    return rows
+
 
 def get_fund_realtime():
-    """从天天基金获取基金实时估值"""
+    """从天天基金获取基金实时估值（短超时 2.5s，避免池外参考标的拖慢整页）。"""
     try:
         headers = {'User-Agent': 'Mozilla/5.0', 'Referer': 'https://fund.eastmoney.com/'}
         url = f'https://fundgz.1234567.com.cn/js/{FUND_CODE}.js'
-        r = requests.get(url, headers=headers, timeout=5)
+        r = _get_session().get(url, headers=headers, timeout=2.5)
         text = r.text.strip()
         if text.startswith('jsonpgz('):
             data = json.loads(text[8:-2])
             return float(data.get('gsz', 0) or 0), float(data.get('gszzl', 0) or 0)
         return None, None
-    except Exception as e:
+    except Exception:
         return None, None
 
 
