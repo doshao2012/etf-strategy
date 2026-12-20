@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-AI轮动策略（三版本：稳健版 / 均衡版 / 激进版）
+AI轮动策略（三版本：稳健版 / 均衡版 / 激进版 · 含第0层牛市非双创宽基外卡）
 ================================================================================
-- 稳健版（宽基）：纯 6 宽基 v3 定稿（25日趋势 + R²≥0.20 + 15日防阴跌 + zscore防暴跌
+- 第0层（牛市外卡 · 极简克制版 · 只加入不替换）：默认纯双创核心池；每月首个交易日判定，
+  仅当沪深300站上 MA60 & MA120（整体牛市），且全市场 5 大非双创宽基（上证50/沪深300/
+  中证500/中证1000/中证2000）中最强者近 60 日涨幅 ≥ 6% 且领先最强双创 ≥ 10% 时，将该
+  领头宽基临时加入第一层与双创同场竞争（保留双创，同时激活其动态行业子池）。
+- 稳健版（宽基）：核心宽基 v3 定稿（25日趋势 + R²≥0.20 + 15日防阴跌 + zscore防暴跌
   + 28%控波 + 双创半仓分仓 + 十年国债/银华日利双阶防御）
 - 均衡版（行业控波）：双层 v5.1 全市场自动发现纯行业（40日选强、不二次降仓、纯Top-1、
   保留第一层 R²≥0.20 与 28% 波动率控波）
@@ -40,7 +44,7 @@ KLINE_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_kline_cache.json")
 KLINE_TAIL_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_tail_cache.json")
 BACKTEST_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_backtest_cache.json")
 TAIL_KEEP_DAYS = 160
-BT_SCHEMA = 5
+BT_SCHEMA = 6
 
 
 def bj_now():
@@ -93,7 +97,7 @@ def _sanitize_qfq_rows(code, name, rows):
     clean = [r for r in rows if len(r) >= 3 and float(r[1]) > 0]
     if not clean:
         return clean
-    if code in CORE_CODES or code in (BOND_CODE, CASH_CODE, HS300_CODE):
+    if code in CORE_CODES or code in WILDCARD_CODES or code in (BOND_CODE, CASH_CODE, HS300_CODE):
         return clean
     # 严重等差前复权畸变阈值 = 涨跌停上限 × 1.25（主板 >12.5%、双创 >25%）
     severe_lim = _daily_limit_for(code, name) * 1.25
@@ -143,6 +147,23 @@ EXTRA_ANCHORS = [
     {"code": "511880", "market": "sh", "name": "银华日利"},
     {"code": "510300", "market": "sh", "name": "沪深300ETF"},
 ]
+
+# 第0层：全市场 5 大非双创宽基外卡候选池（零手选，极简克制版：60日动量 + 月频评估 + 只加入不替换）
+WILDCARD_CANDIDATES = [
+    {"code": "510050", "market": "sh", "name": "上证50ETF"},
+    {"code": "510300", "market": "sh", "name": "沪深300ETF"},
+    {"code": "510500", "market": "sh", "name": "中证500ETF"},
+    {"code": "512100", "market": "sh", "name": "中证1000ETF"},
+    {"code": "563300", "market": "sh", "name": "中证2000ETF"},
+]
+WILDCARD_CODES = [x["code"] for x in WILDCARD_CANDIDATES]
+GROWTH_BROAD_CODES = ["159915", "588000", "588220"]
+WILDCARD_LOOKBACK = 60          # 60日动量窗口（极简克制版）
+WILDCARD_MIN_RET = 0.06         # 自身 60 日涨幅门槛 >= 6%
+WILDCARD_MARGIN = 0.10          # 领先最强双创 >= 10%
+WILDCARD_BULL_MA_SHORT = 60     # 全市场牛市门控短均线: 沪深300 > MA60
+WILDCARD_BULL_MA_LONG = 120     # 全市场牛市门控长均线: 沪深300 > MA120
+WILDCARD_HETERO_CORR = 0.80     # 外卡子池归属排他阈值: 与异质宽基相关性 <0.80 时需严格更贴近自身
 
 # 内置高覆盖行业种子池（兼顾 2020-2026 历史连续性与新浪榜单临时不可用兜底；不硬绑定板块，仍由 120 日相关性动态归属）
 SEED_INDUSTRY_ETFS = [
@@ -238,7 +259,8 @@ VERSIONS = [
         "r2_floor": 0.20,
         "vol_target": 0.28,
         "params_doc": [
-            {"label": "执行标的", "value": "纯6宽基", "meaning": "仅在创业板/科创50/科创100/黄金/纳指/十年国债内轮动，不做行业映射"},
+            {"label": "第0层·牛市外卡", "value": "60日·月频·只加不替", "meaning": "沪深300站上MA60/MA120且非双创宽基60日≥6%并领先双创≥10%时，月初临时加入第一层同场竞争"},
+            {"label": "执行标的", "value": "核心宽基", "meaning": "默认在创业板/科创50/科创100/黄金/纳指/十年国债内轮动（外卡激活时增至7只），不做行业映射"},
             {"label": "趋势底线 R²", "value": "≥ 0.20", "meaning": "过滤无序震荡杂波，要求 25 日对数趋势平滑度达标"},
             {"label": "目标波动上限", "value": "28%", "meaning": "超过 28% 年化波动自动缩仓，余钱流入十年国债/银华日利"},
             {"label": "双创分仓", "value": "开启", "meaning": "双创霸榜前二时各拿半仓独立控波，分散单一板块急跌冲击"},
@@ -258,7 +280,8 @@ VERSIONS = [
         "r2_floor": 0.20,
         "vol_target": 0.28,
         "params_doc": [
-            {"label": "执行标的", "value": "全市场行业 (40日)", "meaning": "双创触发时按 120 日相关性≥0.55 自动发现该板块纯行业，40 日动量选 Top-1"},
+            {"label": "第0层·牛市外卡", "value": "60日·月频·只加不替", "meaning": "沪深300站上MA60/MA120且非双创宽基60日≥6%并领先双创≥10%时，月初临时加入第一层并开放对应行业子池"},
+            {"label": "执行标的", "value": "全市场行业 (40日)", "meaning": "双创或外卡触发时按 120 日相关性≥0.55 自动发现该板块纯行业，40 日动量选 Top-1"},
             {"label": "趋势底线 R²", "value": "≥ 0.20", "meaning": "保留严格趋势平滑度门槛，过滤宽基震荡期假信号"},
             {"label": "目标波动上限", "value": "28% (不二次降仓)", "meaning": "第一层宽基按 28% 控波，换入行业后沿用宽基仓位吃行业弹性"},
             {"label": "持仓集中度", "value": "纯 Top-1", "meaning": "关闭双创分仓，集中火力押注当下最强单一主线"},
@@ -278,7 +301,8 @@ VERSIONS = [
         "r2_floor": 0.10,
         "vol_target": None,
         "params_doc": [
-            {"label": "执行标的", "value": "全市场行业 (40日)", "meaning": "双创触发时自动从全市场发现该板块纯行业，40 日风险调整动量选 Top-1"},
+            {"label": "第0层·牛市外卡", "value": "60日·月频·只加不替", "meaning": "沪深300站上MA60/MA120且非双创宽基60日≥6%并领先双创≥10%时，月初临时加入第一层并开放对应行业子池"},
+            {"label": "执行标的", "value": "全市场行业 (40日)", "meaning": "双创或外卡触发时自动从全市场发现该板块纯行业，40 日风险调整动量选 Top-1"},
             {"label": "趋势底线 R²", "value": "≥ 0.10", "meaning": "大幅放宽拟合度要求，更早切入产业反转与 V 型主升启动"},
             {"label": "目标波动上限", "value": "不限 (满仓)", "meaning": "关闭 28% 控波上限，只要信号合格直接 100% 满仓吃满主升浪"},
             {"label": "持仓集中度", "value": "纯 Top-1", "meaning": "关闭双创分仓，单押排名第一的强势主线行业"},
@@ -472,7 +496,7 @@ def _update_one_kline(symbol, old_entry, today_str):
     """单只 ETF 历史日线增量更新（若遇到分红除权导致前复权价整体偏移则自动重拉全量）。"""
     old_rows = (old_entry or {}).get("rows") or []
     old_date = (old_entry or {}).get("date") or ""
-    is_core = symbol[2:] in CORE_CODES
+    is_core = symbol[2:] in CORE_CODES or symbol[2:] in WILDCARD_CODES or symbol[2:] in (BOND_CODE, CASH_CODE, HS300_CODE)
     # 注意：新上市行业 ETF 行数可能不足 40 天，只要今天已同步过就不应重复拉取！
     if old_date == today_str and (not is_core or len(old_rows) >= 40):
         return symbol, old_entry, False
@@ -544,7 +568,7 @@ def sync_all_klines(etf_metas):
     for meta in etf_metas:
         sym = f"{meta['market']}{meta['code']}"
         entry = cache.get(sym)
-        is_core = meta["code"] in CORE_CODES
+        is_core = meta["code"] in CORE_CODES or meta["code"] in WILDCARD_CODES or meta["code"] in (BOND_CODE, CASH_CODE, HS300_CODE)
         if not entry or entry.get("date") != today_str or (is_core and len(entry.get("rows") or []) < 40):
             todo.append((sym, entry))
 
@@ -570,7 +594,9 @@ def sync_all_klines(etf_metas):
 def load_kline_tail_fast(etf_metas):
     """热请求直读进程内存 / 350KB 尾部缓存，避免每次重读 4.2MB 多年全量 K 线。"""
     today_str = bj_now().strftime("%Y-%m-%d")
-    core_syms = [f"{m['market']}{m['code']}" for m in CORE_POOL]
+    core_syms = list(dict.fromkeys(
+        f"{m['market']}{m['code']}" for m in (CORE_POOL + EXTRA_ANCHORS + WILDCARD_CANDIDATES)
+    ))
 
     mem_tail = _MEM.get("tail")
     if mem_tail and mem_tail[0] == today_str:
@@ -716,7 +742,8 @@ def precompute_features(close_df, money_wan_df):
         m20_wan = pd.Series(m_arr).rolling(20, min_periods=5).mean().values
 
         ann15, _ = rolling_wreg(arr, SHORT_LOOKBACK)
-        ann25, r2_25 = rolling_wreg(arr, LOOKBACK_DAYS) if code in CORE_CODES else (None, None)
+        is_radar = (code in CORE_CODES) or (code in WILDCARD_CODES)
+        ann25, r2_25 = rolling_wreg(arr, LOOKBACK_DAYS) if is_radar else (None, None)
 
         feats[code] = {
             "arr": arr,
@@ -814,7 +841,7 @@ def precompute_live_features(close_df, money_wan_df):
         m5_v = float(np.mean(m5_ok)) if len(m5_ok) >= 1 else np.nan
 
         a15, _ = _wreg_last(log_p, SHORT_LOOKBACK)
-        if code in CORE_CODES:
+        if code in CORE_CODES or code in WILDCARD_CODES:
             a25, r25 = _wreg_last(log_p, LOOKBACK_DAYS)
             ann25_arr, r2_arr = _slot(a25), _slot(r25)
         else:
@@ -960,7 +987,157 @@ def discover_dynamic_pools_at(rets_df, money_wan_df, idx, industry_codes, name_m
         kc100_pool = list(dict.fromkeys([c for c in kc50_pool if c != "588000"] + ["588220"]))
 
     pool_map = {"159915": cy_pool, "588000": kc50_pool, "588220": kc100_pool}
+
+    # 第0层外卡非双创宽基动态行业子池（纯因果，仅与异质宽基 corr<0.80 做排他对照，不改动双创三池）
+    all_b_list = list(dict.fromkeys(GROWTH_BROAD_CODES + WILDCARD_CODES))
+    valid_b = [b for b in all_b_list if valid_anchor(b) is not None]
+    b_corr_df = win_r[valid_b].corr() if len(valid_b) >= 2 else pd.DataFrame()
+    corr_by_b = {b: sub_r.corrwith(win_r[b]) for b in valid_b}
+    for wb in WILDCARD_CODES:
+        if wb not in corr_by_b:
+            pool_map[wb] = [wb]
+            continue
+        c_wb = corr_by_b[wb]
+        hetero_b = []
+        if not b_corr_df.empty and wb in b_corr_df.index:
+            for ob in valid_b:
+                if ob != wb:
+                    bv = float(b_corr_df.loc[wb, ob])
+                    if not np.isnan(bv) and bv < WILDCARD_HETERO_CORR:
+                        hetero_b.append(ob)
+        qual = []
+        for code in liquid:
+            rb = float(c_wb.get(code, np.nan))
+            if np.isnan(rb) or rb < AUTO_CORR_FLOOR or rb >= AUTO_BROAD_CLONE_CORR:
+                continue
+            is_clone = False
+            for ob in valid_b:
+                vo = float(corr_by_b[ob].get(code, np.nan))
+                if not np.isnan(vo) and vo >= AUTO_BROAD_CLONE_CORR:
+                    is_clone = True
+                    break
+            if is_clone:
+                continue
+            if hetero_b:
+                max_h = -1.0
+                for ob in hetero_b:
+                    vh = float(corr_by_b[ob].get(code, np.nan))
+                    if not np.isnan(vh) and vh > max_h:
+                        max_h = vh
+                if rb <= max_h:
+                    continue
+            qual.append(code)
+            corr_lookup[(wb, code)] = round(rb, 3)
+
+        qual.sort(key=lambda c: avg_m_map.get(c, 0.0), reverse=True)
+        sel = []
+        for code in qual:
+            is_twin = False
+            for kept in sel:
+                rp = float(win_r[code].corr(win_r[kept]))
+                if not np.isnan(rp) and rp >= AUTO_TWIN_CORR:
+                    is_twin = True
+                    break
+            if not is_twin:
+                sel.append(code)
+                if len(sel) >= 40:
+                    break
+        if wb not in sel:
+            sel.append(wb)
+        pool_map[wb] = sel
+
     return pool_map, corr_lookup, avg_m_map
+
+
+def evaluate_wildcard_at(feats, idx, name_map):
+    """
+    第0层：牛市非双创宽基外卡判定（极简克制版 · 60日动量 · 只加入不替换 · 严格无未来函数）。
+    触发需同时满足：
+      1. 整体牛市：沪深300当前价 > MA60 且 > MA120；
+      2. 非双创领头羊（50/300/500/1000/2000 中 60 日涨幅最高者）自身 60 日涨幅 >= 6%；
+      3. 该非双创领头羊 60 日涨幅严格领先最强双创 >= 10%。
+    """
+    hs = feats.get(HS300_CODE)
+    is_bull = False
+    p_hs = ma60 = ma120 = None
+    if hs is not None and idx >= WILDCARD_BULL_MA_LONG - 1:
+        arr_h = hs["arr"]
+        p_raw = float(arr_h[idx])
+        w60 = arr_h[idx - WILDCARD_BULL_MA_SHORT + 1: idx + 1]
+        w120 = arr_h[idx - WILDCARD_BULL_MA_LONG + 1: idx + 1]
+        if math.isfinite(p_raw) and p_raw > 0 and not np.isnan(w60).any() and not np.isnan(w120).any():
+            p_hs = p_raw
+            ma60 = float(np.mean(w60))
+            ma120 = float(np.mean(w120))
+            is_bull = (p_hs > ma60) and (p_hs > ma120)
+
+    lb = WILDCARD_LOOKBACK
+    best_g_code, best_g_ret = None, None
+    for gc in GROWTH_BROAD_CODES:
+        fg = feats.get(gc)
+        if fg is None or idx < lb:
+            continue
+        p0, p1 = float(fg["arr"][idx - lb]), float(fg["arr"][idx])
+        if math.isfinite(p0) and math.isfinite(p1) and p0 > 0 and p1 > 0:
+            rg = p1 / p0 - 1.0
+            if best_g_ret is None or rg > best_g_ret:
+                best_g_ret = rg
+                best_g_code = gc
+
+    cand_rows = []
+    leader_code, leader_ret = None, None
+    for wc in WILDCARD_CODES:
+        fw = feats.get(wc)
+        rw = None
+        if fw is not None and idx >= lb:
+            p0, p1 = float(fw["arr"][idx - lb]), float(fw["arr"][idx])
+            if math.isfinite(p0) and math.isfinite(p1) and p0 > 0 and p1 > 0:
+                rw = p1 / p0 - 1.0
+                if leader_ret is None or rw > leader_ret:
+                    leader_ret = rw
+                    leader_code = wc
+        cand_rows.append({
+            "code": wc,
+            "name": name_map.get(wc, wc),
+            "ret60": _safe_round(rw * 100.0, 2) if rw is not None else None,
+            "vsGrowth": _safe_round((rw - best_g_ret) * 100.0, 2) if (rw is not None and best_g_ret is not None) else None,
+        })
+    cand_rows.sort(key=lambda x: (x["ret60"] is None, -(x["ret60"] if x["ret60"] is not None else -999.0)))
+
+    active_code = None
+    lead_margin = (leader_ret - best_g_ret) if (leader_ret is not None and best_g_ret is not None) else None
+    if not is_bull:
+        reason = "沪深300未同时站上 MA60 与 MA120，市场非整体牛市，维持纯双创池"
+    elif best_g_ret is None or leader_ret is None:
+        reason = "历史窗口数据不足，维持纯双创池"
+    elif leader_ret < WILDCARD_MIN_RET:
+        reason = f"最强非双创 {name_map.get(leader_code, leader_code)} 60日涨幅 {leader_ret*100:+.1f}% 未达 +{WILDCARD_MIN_RET*100:.0f}% 门槛"
+    elif lead_margin < WILDCARD_MARGIN:
+        reason = f"最强非双创 {name_map.get(leader_code, leader_code)}({leader_ret*100:+.1f}%) 领先双创 {lead_margin*100:+.1f}%，未达 +{WILDCARD_MARGIN*100:.0f}% 门槛"
+    else:
+        active_code = leader_code
+        reason = (
+            f"牛市外卡激活：{name_map.get(active_code, active_code)} 60日 {leader_ret*100:+.1f}% "
+            f"领先 {name_map.get(best_g_code, best_g_code)}({best_g_ret*100:+.1f}%) {lead_margin*100:+.1f}%，已加入第一层同场竞争"
+        )
+
+    return {
+        "activeCode": active_code,
+        "activeName": name_map.get(active_code, active_code) if active_code else None,
+        "isBull": is_bull,
+        "hs300Price": _safe_round(p_hs, 3),
+        "hs300Ma60": _safe_round(ma60, 3),
+        "hs300Ma120": _safe_round(ma120, 3),
+        "bestGrowthCode": best_g_code,
+        "bestGrowthName": name_map.get(best_g_code, best_g_code) if best_g_code else None,
+        "bestGrowthRet60": _safe_round(best_g_ret * 100.0, 2) if best_g_ret is not None else None,
+        "leaderCode": leader_code,
+        "leaderName": name_map.get(leader_code, leader_code) if leader_code else None,
+        "leaderRet60": _safe_round(leader_ret * 100.0, 2) if leader_ret is not None else None,
+        "leadMargin": _safe_round(lead_margin * 100.0, 2) if lead_margin is not None else None,
+        "reason": reason,
+        "candidates": cand_rows,
+    }
 
 
 def pick_defensive_at(feats, idx):
@@ -973,7 +1150,7 @@ def pick_defensive_at(feats, idx):
     return CASH_CODE
 
 
-def evaluate_day_signal(feats, idx, ver_cfg, pool_map=None):
+def evaluate_day_signal(feats, idx, ver_cfg, pool_map=None, active_codes=None):
     """计算单个交易日（含历史日或实时日）在给定版本参数下的目标权重与明细。"""
     r2_floor = ver_cfg["r2_floor"]
     vol_target = ver_cfg["vol_target"]
@@ -981,10 +1158,11 @@ def evaluate_day_signal(feats, idx, ver_cfg, pool_map=None):
     use_proxy = ver_cfg["enable_board_proxy"]
     proxy_lb = ver_cfg["proxy_lookback"]
 
+    eval_codes = active_codes if active_codes is not None else CORE_CODES
     cands = []
-    for code in CORE_CODES:
+    for code in eval_codes:
         f = feats.get(code)
-        if f is None:
+        if f is None or f["ann25"] is None or f["r2_25"] is None:
             continue
         ann = f["ann25"][idx]
         r2 = f["r2_25"][idx]
@@ -1145,16 +1323,25 @@ def run_historical_backtests(close_df, money_wan_df, feats, industry_codes, name
     rets_df = close_df.pct_change()
     d2i = {d: i for i, d in enumerate(close_df.index)}
 
-    # 按月预计算全市场动态发现池（仅计算一次，供均衡版 & 激进版共享，极快！）
+    # 按月预计算全市场动态发现池 & 第0层牛市外卡（极简克制版：月初首个交易日判定，只加入不替换）
     monthly_pools = {}
+    monthly_wildcards = {}
     last_ym = None
     cur_pool = {"159915": ["159915"], "588000": ["588000"], "588220": ["588220"]}
+    cur_wc_code = None
+    latest_month_wc = None
     for dt in sub_dates:
         ym = (dt.year, dt.month)
         if ym != last_ym:
-            cur_pool, _, _ = discover_dynamic_pools_at(rets_df, money_wan_df, d2i[dt], industry_codes, name_map)
+            idx_m = d2i[dt]
+            cur_pool, _, _ = discover_dynamic_pools_at(rets_df, money_wan_df, idx_m, industry_codes, name_map)
+            wc_info = evaluate_wildcard_at(feats, idx_m, name_map)
+            wc_info["evalDate"] = dt.strftime("%Y-%m-%d")
+            cur_wc_code = wc_info["activeCode"]
+            latest_month_wc = wc_info
             last_ym = ym
         monthly_pools[dt] = cur_pool
+        monthly_wildcards[dt] = cur_wc_code
 
     bench_s = close_df[HS300_CODE].loc[sub_dates].ffill().bfill() if HS300_CODE in close_df.columns else None
     nav_series_map = {}
@@ -1184,8 +1371,12 @@ def run_historical_backtests(close_df, money_wan_df, feats, industry_codes, name
                         dr += w * (p1 / p0 - 1.0)
                 nav *= (1.0 + dr)
 
-            # 2. 当日按策略信号调仓（10% 漂移死区 + 双边万二费率，银华日利免佣）
-            new_w, meta_map = evaluate_day_signal(feats, idx, ver, monthly_pools[dt] if ver["enable_board_proxy"] else None)
+            # 2. 当日按策略信号调仓（10% 漂移死区 + 双边万二费率，银华日利免佣；外卡激活时只加入不替换）
+            wc_code = monthly_wildcards[dt]
+            day_codes = list(dict.fromkeys(CORE_CODES + [wc_code])) if wc_code else CORE_CODES
+            new_w, meta_map = evaluate_day_signal(
+                feats, idx, ver, monthly_pools[dt] if ver["enable_board_proxy"] else None, active_codes=day_codes
+            )
             actual_w = dict(weights)
             cost = 0.0
             sold_items = []
@@ -1336,6 +1527,7 @@ def run_historical_backtests(close_df, money_wan_df, feats, industry_codes, name
             "corrLookup": [[b, c, v] for (b, c), v in lp_corr.items()],
             "avgMoney": {c: round(float(v), 2) for c, v in lp_avg_m.items()},
         },
+        "monthWildcard": latest_month_wc,
     }
     _atomic_write_json(BACKTEST_CACHE_FILE, result)
     _MEM["bt"] = (end_day_str, result)
@@ -1344,11 +1536,12 @@ def run_historical_backtests(close_df, money_wan_df, feats, industry_codes, name
 
 # ==================== 6. 实盘宽基雷达与动态子池明细构造 ====================
 
-def build_broad_board(feats, idx, rt_map, name_map):
+def build_broad_board(feats, idx, rt_map, name_map, active_wildcard=None):
     rows = []
-    for code in CORE_CODES:
+    eval_codes = list(dict.fromkeys(CORE_CODES + [active_wildcard])) if active_wildcard else CORE_CODES
+    for code in eval_codes:
         f = feats.get(code)
-        if f is None:
+        if f is None or f["ann25"] is None or f["r2_25"] is None:
             continue
         p = float(f["arr"][idx])
         if not math.isfinite(p):
@@ -1403,6 +1596,7 @@ def build_broad_board(feats, idx, rt_map, name_map):
         rows.append({
             "code": code,
             "name": name_map.get(code, code),
+            "isWildcard": bool(active_wildcard and code == active_wildcard),
             "price": _safe_round(p, 3, default=0.0),
             "changePct": _safe_round(chg, 2),
             "ann25": _safe_round(ann25 * 100.0, 1) if not np.isnan(ann25) else None,
@@ -1420,9 +1614,8 @@ def build_broad_board(feats, idx, rt_map, name_map):
     return rows
 
 
-def build_dynamic_pool_view(feats, idx, pool_map, corr_lookup, avg_m_map, rt_map, name_map):
-    out = {}
-    for b_code, key in (("159915", "chinext"), ("588000", "kc50"), ("588220", "kc100")):
+def build_dynamic_pool_view(feats, idx, pool_map, corr_lookup, avg_m_map, rt_map, name_map, active_wildcard=None):
+    def _build_items(b_code):
         items = []
         for te in pool_map.get(b_code, []):
             ft = feats.get(te)
@@ -1430,7 +1623,7 @@ def build_dynamic_pool_view(feats, idx, pool_map, corr_lookup, avg_m_map, rt_map
                 continue
             arr = ft["arr"]
             p = float(arr[idx])
-            if np.isnan(p) or p <= 0:
+            if not math.isfinite(p) or p <= 0:
                 continue
             ret40 = (p / float(arr[idx - 40]) - 1.0) if idx >= 40 and not np.isnan(arr[idx - 40]) and arr[idx - 40] > 0 else np.nan
             v40 = ft["vol40"][idx]
@@ -1451,25 +1644,35 @@ def build_dynamic_pool_view(feats, idx, pool_map, corr_lookup, avg_m_map, rt_map
 
             rt = rt_map.get(te) or {}
             chg = rt.get("change_pct")
-            if chg is None and idx > 0 and arr[idx - 1] > 0:
-                chg = round((p / float(arr[idx - 1]) - 1.0) * 100.0, 2)
+            if chg is None and idx > 0 and math.isfinite(float(arr[idx - 1])) and float(arr[idx - 1]) > 0:
+                chg = _safe_round((p / float(arr[idx - 1]) - 1.0) * 100.0, 2)
 
             items.append({
                 "code": te,
                 "name": name_map.get(te, te),
                 "isFallback": te == b_code,
-                "price": round(p, 3),
-                "changePct": chg,
-                "ret40": round(float(ret40) * 100.0, 2) if not np.isnan(ret40) else None,
-                "ann15": round(float(a15) * 100.0, 1) if not np.isnan(a15) else None,
-                "score40": round(float(sc40), 3) if not np.isnan(sc40) else None,
+                "price": _safe_round(p, 3, default=0.0),
+                "changePct": _safe_round(chg, 2),
+                "ret40": _safe_round(float(ret40) * 100.0, 2) if not np.isnan(ret40) else None,
+                "ann15": _safe_round(float(a15) * 100.0, 1) if not np.isnan(a15) else None,
+                "score40": _safe_round(float(sc40), 3) if not np.isnan(sc40) else None,
                 "corr120": corr_lookup.get((b_code, te), 1.0 if te == b_code else None),
-                "avgMoneyYi": round(avg_m_map.get(te, float(m5) if not np.isnan(m5) else 0.0) / 10000.0, 2),
+                "avgMoneyYi": _safe_round(avg_m_map.get(te, float(m5) if not np.isnan(m5) else 0.0) / 10000.0, 2, default=0.0),
                 "status": status,
             })
 
         items.sort(key=lambda x: (x["status"] != "合格", -(x["score40"] if x["score40"] is not None else -999.0)))
-        out[key] = items[:12]
+        return items[:12]
+
+    out = {}
+    for b_code, key in (("159915", "chinext"), ("588000", "kc50"), ("588220", "kc100")):
+        out[key] = _build_items(b_code)
+    if active_wildcard:
+        out["wildcard"] = {
+            "code": active_wildcard,
+            "name": name_map.get(active_wildcard, active_wildcard),
+            "items": _build_items(active_wildcard),
+        }
     return out
 
 
@@ -1535,17 +1738,19 @@ def main():
     t0 = time.time()
     now = bj_now()
 
-    # 1. 构建全市场 ETF 列表（核心 6 宽基 + 防御/锚点 + 新浪实时全市场纯行业）
+    # 1. 构建全市场 ETF 列表（核心 6 宽基 + 防御/锚点 + 第0层5大非双创宽基 + 新浪实时全市场纯行业）
     industry_items, uni_source = fetch_sina_etf_universe()
     all_metas_map = {}
-    for m in CORE_POOL + EXTRA_ANCHORS:
-        all_metas_map[m["code"]] = dict(m)
+    for m in CORE_POOL + EXTRA_ANCHORS + WILDCARD_CANDIDATES:
+        if m["code"] not in all_metas_map:
+            all_metas_map[m["code"]] = dict(m)
     for m in industry_items:
         if m["code"] not in all_metas_map:
             all_metas_map[m["code"]] = dict(m)
     all_metas = list(all_metas_map.values())
     name_map = {m["code"]: m["name"] for m in all_metas}
-    industry_codes = [m["code"] for m in industry_items if m["code"] not in CORE_CODES and m["code"] not in (BOND_CODE, CASH_CODE, HS300_CODE)]
+    non_ind_set = set(CORE_CODES) | set(WILDCARD_CODES) | {BOND_CODE, CASH_CODE, HS300_CODE}
+    industry_codes = [m["code"] for m in industry_items if m["code"] not in non_ind_set]
 
     # 2. 快速加载最近 160 日尾部缓存（热请求不碰 4.2MB 全量历史），并并发拉取腾讯实时价（绝不缓存）
     full_kline_cache, tail_syms = load_kline_tail_fast(all_metas)
@@ -1681,6 +1886,14 @@ def main():
             c_live.pct_change(), m_live, pool_end_pos, industry_codes, name_map
         )
 
+    # 6.5 第0层牛市非双创宽基外卡状态（极简克制版：月初首个交易日判定，只加入不替换）
+    live_wc_info = evaluate_wildcard_at(feats_live, live_idx_use, name_map)
+    live_wc_info["evalDate"] = live_day_str
+    is_new_month_open = is_live_open and (live_day_str[:7] != prev_confirmed_date[:7])
+    effective_wc = live_wc_info if is_new_month_open else ((bt_data or {}).get("monthWildcard") or live_wc_info)
+    active_wildcard_code = effective_wc.get("activeCode")
+    live_active_codes = list(dict.fromkeys(CORE_CODES + [active_wildcard_code])) if active_wildcard_code else CORE_CODES
+
     def _safe_price_and_chg(code):
         f_c = feats_live.get(code)
         p_val = None
@@ -1720,7 +1933,11 @@ def main():
         if is_live_open:
             # 盘中（含午休）：拿最新实时价试算今日预计推荐，并与昨日确认持仓做差异对比
             rec_w, rec_meta = evaluate_day_signal(
-                feats_live, live_idx_use, ver, live_pool_map if ver["enable_board_proxy"] else None
+                feats_live,
+                live_idx_use,
+                ver,
+                live_pool_map if ver["enable_board_proxy"] else None,
+                active_codes=live_active_codes,
             )
             rec_holdings = []
             for c, w in sorted(rec_w.items(), key=lambda kv: (kv[0] in (BOND_CODE, CASH_CODE), -kv[1])):
@@ -1791,11 +2008,25 @@ def main():
             },
         })
 
-    # 7. 构造透明诊断视图（第一层6宽基雷达 + 第二层今日动态行业子池）
-    broad_board = build_broad_board(feats_live, live_idx_use, rt_map, name_map)
+    # 7. 构造透明诊断视图（第0层牛市外卡 + 第一层宽基雷达 + 第二层今日动态行业子池）
+    broad_board = build_broad_board(feats_live, live_idx_use, rt_map, name_map, active_wildcard=active_wildcard_code)
     dynamic_pools = build_dynamic_pool_view(
-        feats_live, live_idx_use, live_pool_map, live_corr_lookup, live_avg_m, rt_map, name_map
+        feats_live, live_idx_use, live_pool_map, live_corr_lookup, live_avg_m, rt_map, name_map,
+        active_wildcard=active_wildcard_code,
     )
+    wildcard_payload = {
+        "preset": "极简克制版",
+        "mode": "只加入不替换",
+        "lookback": WILDCARD_LOOKBACK,
+        "minRetPct": round(WILDCARD_MIN_RET * 100.0, 1),
+        "marginPct": round(WILDCARD_MARGIN * 100.0, 1),
+        "freq": "月初首个交易日",
+        "evalDate": effective_wc.get("evalDate", prev_confirmed_date),
+        "activeCode": active_wildcard_code,
+        "activeName": name_map.get(active_wildcard_code, active_wildcard_code) if active_wildcard_code else None,
+        "activeReason": effective_wc.get("reason", ""),
+        "liveCheck": live_wc_info,
+    }
 
     cost_ms = int((time.time() - t0) * 1000)
     payload = {
@@ -1815,9 +2046,10 @@ def main():
                 "industryCount": len(industry_codes),
                 "backtestStart": (bt_data or {}).get("startDate", BACKTEST_START_DATE),
                 "backtestAsOf": prev_confirmed_date,
-                "backtestNote": "历史回测截至最新已收盘交易日（公网免费接口无多年 14:20 分钟线，按前复权日收盘价近似 14:20 执行，双边万二费率）；交易日盘中自动按此刻实时价试算，建议每日 14:20 刷新执行。",
+                "backtestNote": "历史回测截至最新已收盘交易日（公网免费接口无多年 14:20 分钟线，按前复权日收盘价近似 14:20 执行，双边万二费率）；已集成第0层牛市非双创宽基外卡（极简克制版·月初评估·只加入不替换）；交易日盘中自动按此刻实时价试算，建议每日 14:20 刷新执行。",
                 "costMs": cost_ms,
             },
+            "wildcard": wildcard_payload,
             "versions": versions_out,
             "equityCurve": (bt_data or {}).get("equityCurve") or [],
             "broadBoard": broad_board,
@@ -1826,6 +2058,7 @@ def main():
                 "chinext": dynamic_pools["chinext"],
                 "kc50": dynamic_pools["kc50"],
                 "kc100": dynamic_pools["kc100"],
+                "wildcard": dynamic_pools.get("wildcard"),
             },
         },
     }

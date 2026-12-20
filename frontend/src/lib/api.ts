@@ -705,6 +705,7 @@ export interface AiRotationCurvePoint {
 export interface AiRotationBroadRow {
   code: string;
   name: string;
+  isWildcard?: boolean;
   price: number;
   changePct: number | null;
   ann25: number | null;
@@ -732,6 +733,52 @@ export interface AiRotationPoolItem {
   status: string;
 }
 
+export interface AiRotationWildcardCandidate {
+  code: string;
+  name: string;
+  ret60: number | null;
+  vsGrowth: number | null;
+}
+
+export interface AiRotationWildcardCheck {
+  activeCode: string | null;
+  activeName: string | null;
+  isBull: boolean;
+  hs300Price: number | null;
+  hs300Ma60: number | null;
+  hs300Ma120: number | null;
+  bestGrowthCode: string | null;
+  bestGrowthName: string | null;
+  bestGrowthRet60: number | null;
+  leaderCode: string | null;
+  leaderName: string | null;
+  leaderRet60: number | null;
+  leadMargin: number | null;
+  reason: string;
+  evalDate?: string;
+  candidates: AiRotationWildcardCandidate[];
+}
+
+export interface AiRotationWildcardState {
+  preset: string;
+  mode: string;
+  lookback: number;
+  minRetPct: number;
+  marginPct: number;
+  freq: string;
+  evalDate: string;
+  activeCode: string | null;
+  activeName: string | null;
+  activeReason: string;
+  liveCheck: AiRotationWildcardCheck;
+}
+
+export interface AiRotationDynamicWildcardPool {
+  code: string;
+  name: string;
+  items: AiRotationPoolItem[];
+}
+
 export interface AiRotationResponse {
   code: number;
   message: string;
@@ -752,6 +799,7 @@ export interface AiRotationResponse {
       backtestNote: string;
       costMs: number;
     };
+    wildcard?: AiRotationWildcardState;
     versions: AiRotationVersion[];
     equityCurve: AiRotationCurvePoint[];
     broadBoard: AiRotationBroadRow[];
@@ -760,6 +808,7 @@ export interface AiRotationResponse {
       chinext: AiRotationPoolItem[];
       kc50: AiRotationPoolItem[];
       kc100: AiRotationPoolItem[];
+      wildcard?: AiRotationDynamicWildcardPool | null;
     };
   };
 }

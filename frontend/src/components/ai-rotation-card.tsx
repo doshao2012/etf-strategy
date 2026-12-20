@@ -19,6 +19,7 @@ import {
   Activity,
   Radar,
   Info,
+  Zap,
 } from 'lucide-react';
 import type {
   AiRotationResponse,
@@ -33,7 +34,7 @@ type Data = AiRotationResponse['data'];
 type RangeKey = '1y' | '3y' | 'all';
 type ScaleMode = 'return' | 'log';
 type DetailTab = 'yearly' | 'trades' | 'params';
-type PoolKey = 'chinext' | 'kc50' | 'kc100';
+type PoolKey = 'chinext' | 'kc50' | 'kc100' | 'wildcard';
 
 const RANGE_OPTIONS: { key: RangeKey; label: string }[] = [
   { key: '1y', label: '近1年' },
@@ -297,7 +298,7 @@ export default function AiRotationCard({
   data: Data;
   selectedKey: AiRotationVersionKey;
 }) {
-  const { meta, versions, equityCurve, broadBoard, dynamicPools } = data;
+  const { meta, wildcard, versions, equityCurve, broadBoard, dynamicPools } = data;
 
   const [range, setRange] = useState<RangeKey>('all');
   const [scaleMode, setScaleMode] = useState<ScaleMode>('return');
@@ -306,6 +307,7 @@ export default function AiRotationCard({
   const [showAllTrades, setShowAllTrades] = useState(false);
   const [activePool, setActivePool] = useState<PoolKey>('chinext');
   const [showAllPool, setShowAllPool] = useState(false);
+  const [showWildcardDetail, setShowWildcardDetail] = useState(false);
 
   const version =
     versions.find((v) => v.key === selectedKey) || versions[0];
@@ -425,7 +427,23 @@ export default function AiRotationCard({
   );
   const trades = version.backtest.recentTrades || [];
   const visibleTrades = showAllTrades ? trades : trades.slice(0, 6);
-  const poolItems = dynamicPools?.[activePool] || [];
+  const poolTabs = useMemo(() => {
+    const base: { key: PoolKey; label: string }[] = [...POOL_TABS];
+    if (dynamicPools?.wildcard) {
+      base.push({
+        key: 'wildcard',
+        label: `${dynamicPools.wildcard.name.replace('ETF', '')}外卡子池`,
+      });
+    }
+    return base;
+  }, [dynamicPools?.wildcard]);
+
+  const effectivePoolKey: PoolKey =
+    activePool === 'wildcard' && !dynamicPools?.wildcard ? 'chinext' : activePool;
+  const poolItems =
+    effectivePoolKey === 'wildcard'
+      ? dynamicPools?.wildcard?.items || []
+      : dynamicPools?.[effectivePoolKey] || [];
   const visiblePoolItems = showAllPool ? poolItems : poolItems.slice(0, 6);
   const isSettledClose = meta.prevConfirmedDate === meta.quoteDate;
 
@@ -998,13 +1016,133 @@ export default function AiRotationCard({
       {/* ==================== 3. 实时底层打分雷达（跟随当前版本联动） ==================== */}
       <Card className="py-0 gap-0 bg-white border border-slate-200 shadow-sm">
         <CardContent className="p-3 sm:p-4 space-y-4">
-          {/* 第一层：6 只核心宽基 */}
+          {/* 第0层：牛市非双创宽基外卡（极简克制版 · 月初判定 · 只加入不替换） */}
+          {wildcard && (
+            <div
+              className={`rounded-lg border p-2.5 sm:p-3 ${
+                wildcard.activeCode
+                  ? 'bg-amber-50/70 border-amber-200'
+                  : 'bg-slate-50/80 border-slate-200/80'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <Zap
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      wildcard.activeCode ? 'text-amber-600' : 'text-slate-400'
+                    }`}
+                  />
+                  <span className="text-xs font-semibold text-slate-800">
+                    第0层 · 牛市宽基外卡
+                  </span>
+                  {wildcard.activeCode ? (
+                    <span className="px-1.5 py-0.2 text-[10px] rounded bg-amber-500 text-white font-semibold">
+                      外卡激活 · {wildcard.activeName}
+                    </span>
+                  ) : (
+                    <span className="px-1.5 py-0.2 text-[10px] rounded bg-slate-200/80 text-slate-600 font-medium">
+                      待机 · 维持双创池
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                  <span className="hidden sm:inline">
+                    {wildcard.preset} · {wildcard.mode} · {wildcard.freq}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowWildcardDetail((v) => !v)}
+                    className="inline-flex items-center gap-0.5 text-indigo-600 hover:text-indigo-700 font-medium"
+                  >
+                    {showWildcardDetail ? '收起' : '5宽基对照'}
+                    {showWildcardDetail ? (
+                      <ChevronUp className="w-3 h-3" />
+                    ) : (
+                      <ChevronDown className="w-3 h-3" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-1.5 flex items-center gap-x-3 gap-y-1 flex-wrap text-[11px] text-slate-600">
+                <span className="inline-flex items-center gap-1">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      wildcard.liveCheck.isBull ? 'bg-red-500' : 'bg-slate-400'
+                    }`}
+                  />
+                  沪深300
+                  {wildcard.liveCheck.isBull ? '站上MA60/120(牛市)' : '未站稳MA60/120(非牛市)'}
+                </span>
+                {wildcard.liveCheck.leaderName && wildcard.liveCheck.bestGrowthName && (
+                  <span className="font-mono text-[11px]">
+                    领头非双创 {wildcard.liveCheck.leaderName.replace('ETF', '')}{' '}
+                    <b className={pctColor(wildcard.liveCheck.leaderRet60)}>
+                      {signedPct(wildcard.liveCheck.leaderRet60, 1)}
+                    </b>
+                    {' vs 双创 '}
+                    {wildcard.liveCheck.bestGrowthName.replace('ETF', '')}{' '}
+                    <b className={pctColor(wildcard.liveCheck.bestGrowthRet60)}>
+                      {signedPct(wildcard.liveCheck.bestGrowthRet60, 1)}
+                    </b>
+                    {wildcard.liveCheck.leadMargin !== null && (
+                      <span className="text-slate-400 ml-1">
+                        (差 {signedPct(wildcard.liveCheck.leadMargin, 1)})
+                      </span>
+                    )}
+                  </span>
+                )}
+              </div>
+
+              {showWildcardDetail && (
+                <div className="mt-2 pt-2 border-t border-slate-200/70 space-y-2">
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    触发条件：月初首个交易日判定（最近判定日 {wildcard.evalDate}），沪深300 &gt; MA60 且 &gt; MA120，且 5 大非双创宽基中最强者近 {wildcard.lookback} 日涨幅 ≥ +{wildcard.minRetPct}% 并领先最强双创 ≥ +{wildcard.marginPct}% 时，临时加入第一层与双创同场竞争。
+                  </p>
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+                    {wildcard.liveCheck.candidates.map((c) => {
+                      const isAct = wildcard.activeCode === c.code;
+                      return (
+                        <div
+                          key={c.code}
+                          className={`rounded px-2 py-1.5 border text-[11px] ${
+                            isAct
+                              ? 'bg-amber-100/70 border-amber-300'
+                              : 'bg-white border-slate-200/80'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-semibold text-slate-700 truncate">
+                              {c.name.replace('ETF', '')}
+                            </span>
+                            <span className="text-[10px] font-mono text-slate-400">
+                              {c.code}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 flex items-center justify-between font-mono">
+                            <span className={`font-semibold ${pctColor(c.ret60)}`}>
+                              {signedPct(c.ret60, 1)}
+                            </span>
+                            <span className="text-[10px] text-slate-400">
+                              差{signedPct(c.vsGrowth, 1)}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 第一层：核心宽基（默认6只，外卡激活时7只） */}
           <div>
             <div className="flex items-center justify-between flex-wrap gap-1.5 mb-2">
               <div className="flex items-center gap-1.5">
                 <Radar className="w-4 h-4 text-indigo-600" />
                 <h3 className="font-semibold text-slate-800 text-sm">
-                  {usesProxy ? '第一层 · ' : ''}6只核心宽基打分
+                  {usesProxy ? '第一层 · ' : ''}{boardRows.length}只核心宽基打分
                 </h3>
               </div>
               <span className="text-[11px] text-slate-400">
@@ -1032,6 +1170,11 @@ export default function AiRotationCard({
                         <span className="text-[10px] font-mono text-slate-400">
                           {r.code}
                         </span>
+                        {r.isWildcard && (
+                          <span className="px-1 text-[9px] rounded bg-amber-500 text-white font-semibold shrink-0">
+                            外卡
+                          </span>
+                        )}
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">
                         {r.activeScore !== null && (
@@ -1114,6 +1257,11 @@ export default function AiRotationCard({
                           <span className="text-[11px] text-slate-400 font-mono ml-1.5">
                             {r.code}
                           </span>
+                          {r.isWildcard && (
+                            <span className="ml-1.5 px-1.5 py-0.2 text-[10px] rounded bg-amber-500 text-white font-medium">
+                              外卡
+                            </span>
+                          )}
                         </td>
                         <td className="py-1.5 px-2 text-right whitespace-nowrap">
                           <span className="text-slate-700">
@@ -1172,11 +1320,13 @@ export default function AiRotationCard({
                     全市场 {meta.industryCount} 只纯行业 ETF · 120日相关性归属
                   </p>
                 </div>
-                <div className="flex items-center bg-slate-100 rounded-md p-0.5">
-                  {POOL_TABS.map((t) => {
-                    const okCnt = (dynamicPools?.[t.key] || []).filter(
-                      (it) => it.status === '合格'
-                    ).length;
+                <div className="flex items-center bg-slate-100 rounded-md p-0.5 flex-wrap">
+                  {poolTabs.map((t) => {
+                    const list =
+                      t.key === 'wildcard'
+                        ? dynamicPools?.wildcard?.items || []
+                        : dynamicPools?.[t.key] || [];
+                    const okCnt = list.filter((it) => it.status === '合格').length;
                     return (
                       <button
                         key={t.key}
@@ -1186,7 +1336,7 @@ export default function AiRotationCard({
                           setShowAllPool(false);
                         }}
                         className={`px-2 py-0.5 text-[11px] rounded transition-colors ${
-                          activePool === t.key
+                          effectivePoolKey === t.key
                             ? 'bg-white text-indigo-600 font-semibold shadow-xs'
                             : 'text-slate-500 hover:text-slate-700'
                         }`}
