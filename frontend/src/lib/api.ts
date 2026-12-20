@@ -688,7 +688,7 @@ export interface AiRotationVersion {
   action: AiRotationAction;
   backtest: {
     asOf: string;
-    ranges: Record<'1y' | '3y' | 'all', AiRotationRangeStats | null>;
+    ranges: Record<'1y' | '3y' | '2020' | 'all', AiRotationRangeStats | null>;
     yearly: AiRotationYearly[];
     recentTrades: AiRotationTradeRecord[];
   };

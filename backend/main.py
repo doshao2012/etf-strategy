@@ -181,13 +181,13 @@ def _run_script(script_name, args=None, timeout=60):
 def _start_warmup():
     """启动预热入口：等策略函数都定义好后，再交给 _warmup_loop 持续保活。"""
     _warmup_loop([
+        ('ai-rotation', _compute_ai_rotation),
         ('etf-rotation', _compute_etf_rotation),
         ('ma200-trend', _compute_ma200_trend),
         ('mean-reversion', _compute_mean_reversion),
         ('oversold', _compute_oversold),
         ('cyb-dividend', _compute_cyb_dividend),
         ('national-team', _compute_national_team),
-        ('ai-rotation', _compute_ai_rotation),
     ])
 
 

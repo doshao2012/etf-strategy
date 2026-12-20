@@ -31,21 +31,22 @@ import type {
 export type AiRotationVersionKey = AiRotationVersion['key'];
 
 type Data = AiRotationResponse['data'];
-type RangeKey = '1y' | '3y' | 'all';
-type ScaleMode = 'return' | 'log';
+type RangeKey = '1y' | '3y' | '2020' | 'all';
 type DetailTab = 'yearly' | 'trades' | 'params';
 type PoolKey = 'chinext' | 'kc50' | 'kc100' | 'wildcard';
 
 const RANGE_OPTIONS: { key: RangeKey; label: string }[] = [
   { key: '1y', label: '近1年' },
   { key: '3y', label: '近3年' },
-  { key: 'all', label: '2020至今' },
+  { key: '2020', label: '2020至今' },
+  { key: 'all', label: '2017至今' },
 ];
 
 const RANGE_LABELS: Record<RangeKey, string> = {
   '1y': '近1年',
   '3y': '近3年',
-  all: '2020至今',
+  '2020': '2020至今',
+  all: '2017至今',
 };
 
 const VERSION_THEME: Record<
@@ -301,7 +302,6 @@ export default function AiRotationCard({
   const { meta, wildcard, versions, equityCurve, broadBoard, dynamicPools } = data;
 
   const [range, setRange] = useState<RangeKey>('all');
-  const [scaleMode, setScaleMode] = useState<ScaleMode>('return');
   const [compareAll, setCompareAll] = useState(false);
   const [detailTab, setDetailTab] = useState<DetailTab>('yearly');
   const [showAllTrades, setShowAllTrades] = useState(false);
@@ -322,7 +322,10 @@ export default function AiRotationCard({
   const chartData = useMemo<ChartPoint[]>(() => {
     if (!equityCurve.length) return [];
     let filtered = equityCurve;
-    if (range !== 'all') {
+    if (range === '2020') {
+      const sub = equityCurve.filter((p) => p.day >= '2020-01-02');
+      if (sub.length >= 2) filtered = sub;
+    } else if (range !== 'all') {
       const years = range === '1y' ? 1 : 3;
       const lastTs = new Date(equityCurve[equityCurve.length - 1].day).getTime();
       const cutoff = lastTs - years * 365 * 24 * 3600 * 1000;
@@ -621,30 +624,6 @@ export default function AiRotationCard({
                   </button>
                 ))}
               </div>
-              <div className="flex items-center bg-slate-100 rounded-md p-0.5">
-                <button
-                  type="button"
-                  onClick={() => setScaleMode('return')}
-                  className={`px-1.5 py-0.5 text-[11px] rounded transition-colors ${
-                    scaleMode === 'return'
-                      ? 'bg-white text-slate-800 font-medium shadow-xs'
-                      : 'text-slate-500 hover:text-slate-700'
-                  }`}
-                >
-                  收益%
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setScaleMode('log')}
-                  className={`px-1.5 py-0.5 text-[11px] rounded transition-colors ${
-                    scaleMode === 'log'
-                      ? 'bg-white text-slate-800 font-medium shadow-xs'
-                      : 'text-slate-500 hover:text-slate-700'
-                  }`}
-                >
-                  对数
-                </button>
-              </div>
             </div>
           </div>
 
@@ -726,6 +705,7 @@ export default function AiRotationCard({
                 <XAxis
                   dataKey="day"
                   ticks={xTicks}
+                  minTickGap={16}
                   tickFormatter={(v: string) =>
                     range === '1y' ? v.slice(5) : v.slice(0, 4)
                   }
@@ -734,12 +714,9 @@ export default function AiRotationCard({
                   tickLine={false}
                 />
                 <YAxis
-                  scale={scaleMode === 'log' ? 'log' : 'auto'}
-                  domain={scaleMode === 'log' ? ['auto', 'auto'] : yReturnDomain}
+                  domain={yReturnDomain}
                   tickFormatter={(v: number) =>
-                    scaleMode === 'log'
-                      ? `${v >= 10 ? v.toFixed(0) : v.toFixed(1)}x`
-                      : `${v >= 0 ? '+' : ''}${Math.round(v)}%`
+                    `${v >= 0 ? '+' : ''}${Math.round(v)}%`
                   }
                   tick={{ fontSize: 11, fill: '#94a3b8' }}
                   axisLine={false}
@@ -755,13 +732,13 @@ export default function AiRotationCard({
                   }
                 />
                 <ReferenceLine
-                  y={scaleMode === 'log' ? 1 : 0}
+                  y={0}
                   stroke="#cbd5e1"
                   strokeDasharray="3 3"
                 />
                 <Line
                   type="monotone"
-                  dataKey={scaleMode === 'log' ? 'hs300Nav' : 'hs300Ret'}
+                  dataKey="hs300Ret"
                   stroke="#94a3b8"
                   strokeWidth={1.5}
                   strokeDasharray="4 4"
@@ -771,9 +748,7 @@ export default function AiRotationCard({
                 {(compareAll || version.key === 'conservative') && (
                   <Line
                     type="monotone"
-                    dataKey={
-                      scaleMode === 'log' ? 'conservativeNav' : 'conservativeRet'
-                    }
+                    dataKey="conservativeRet"
                     stroke={VERSION_THEME.conservative.color}
                     strokeWidth={version.key === 'conservative' ? 2.5 : 1.4}
                     strokeOpacity={version.key === 'conservative' ? 1 : 0.55}
@@ -784,7 +759,7 @@ export default function AiRotationCard({
                 {(compareAll || version.key === 'balanced') && (
                   <Line
                     type="monotone"
-                    dataKey={scaleMode === 'log' ? 'balancedNav' : 'balancedRet'}
+                    dataKey="balancedRet"
                     stroke={VERSION_THEME.balanced.color}
                     strokeWidth={version.key === 'balanced' ? 2.5 : 1.4}
                     strokeOpacity={version.key === 'balanced' ? 1 : 0.55}
@@ -795,9 +770,7 @@ export default function AiRotationCard({
                 {(compareAll || version.key === 'aggressive') && (
                   <Line
                     type="monotone"
-                    dataKey={
-                      scaleMode === 'log' ? 'aggressiveNav' : 'aggressiveRet'
-                    }
+                    dataKey="aggressiveRet"
                     stroke={VERSION_THEME.aggressive.color}
                     strokeWidth={version.key === 'aggressive' ? 2.5 : 1.4}
                     strokeOpacity={version.key === 'aggressive' ? 1 : 0.55}
