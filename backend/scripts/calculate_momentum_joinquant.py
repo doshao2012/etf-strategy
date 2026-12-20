@@ -13,7 +13,14 @@ import re
 import time
 import types
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+
+
+def bj_now():
+    """当前北京时间（naive datetime），避免 Docker UTC 容器时区错 8 小时。"""
+    return datetime.now(timezone.utc).astimezone(
+        timezone(timedelta(hours=8))
+    ).replace(tzinfo=None)
 
 # 配置文件路径
 # 运行时数据目录：Docker 里由 ETF_DATA_DIR 指向持久卷（否则每次重建容器数据全丢），
@@ -196,7 +203,7 @@ def _fetch_one_kline(market, code, days, today, cached_rows, cached_date):
 
 def get_historical_prices(market, code, days=30, cache=None, auto_save=True):
     """获取历史K线数据（按天缓存 + 旧缓存兜底）。"""
-    today = datetime.now().strftime('%Y-%m-%d')
+    today = bj_now().strftime('%Y-%m-%d')
     cache_key = f"{market}_{code}"
 
     if cache is None:
@@ -218,7 +225,7 @@ def get_historical_prices(market, code, days=30, cache=None, auto_save=True):
 
 def load_config():
     """加载ETF配置和基金数据（全并发预取实时价 + 缺失历史K线 + 场外基金估值，单次读写缓存）。"""
-    today_str = datetime.now().strftime('%Y-%m-%d')
+    today_str = bj_now().strftime('%Y-%m-%d')
     config_path = CONFIG_FILE
     if not os.path.exists(config_path):
         script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -376,7 +383,7 @@ def _fetch_fund_nav_fresh(days, today, fallback_rows):
 
 def get_fund_nav_data(days=35):
     """从天天基金获取基金净值数据（兼容外部单测调用）。"""
-    today = datetime.now().strftime('%Y-%m-%d')
+    today = bj_now().strftime('%Y-%m-%d')
     cache_key = f'fund_{FUND_CODE}'
     cache = load_history_cache()
     cached = cache.get(cache_key) or {}

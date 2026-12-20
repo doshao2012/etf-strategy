@@ -25,7 +25,7 @@ import sys
 import time
 import types
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -40,7 +40,72 @@ KLINE_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_kline_cache.json")
 KLINE_TAIL_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_tail_cache.json")
 BACKTEST_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_backtest_cache.json")
 TAIL_KEEP_DAYS = 160
-BT_SCHEMA = 4
+BT_SCHEMA = 5
+
+
+def bj_now():
+    """当前北京时间（naive datetime），避免 Docker UTC 容器时区错 8 小时。"""
+    return datetime.now(timezone.utc).astimezone(
+        timezone(timedelta(hours=8))
+    ).replace(tzinfo=None)
+
+
+def _safe_round(val, digits=3, default=None):
+    if val is None:
+        return default
+    try:
+        fv = float(val)
+        if math.isfinite(fv):
+            return round(fv, digits)
+    except Exception:
+        pass
+    return default
+
+
+def _sanitize_json(obj):
+    """递归将 NaN/Inf 转为 None，防止 json.dumps 产出非法 JSON 导致前端崩溃。"""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, np.floating):
+        fv = float(obj)
+        return fv if math.isfinite(fv) else None
+    if isinstance(obj, np.integer):
+        return int(obj)
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
+def _daily_limit_for(code, name):
+    """返回该 ETF 的 A 股单日涨跌停幅度（科创/创业/双创 20%，其余 10%）。"""
+    if code.startswith(("588", "589")):
+        return 0.20
+    for kw in ("创业", "双创", "科创"):
+        if kw in (name or ""):
+            return 0.20
+    return 0.10
+
+
+def _sanitize_qfq_rows(code, name, rows):
+    """清洗腾讯等差前复权 K 线：过滤 <=0 价格，并对非核心行业 ETF 屏蔽严重失真的早期分红扣除段。"""
+    clean = [r for r in rows if len(r) >= 3 and float(r[1]) > 0]
+    if not clean:
+        return clean
+    if code in CORE_CODES or code in (BOND_CODE, CASH_CODE, HS300_CODE):
+        return clean
+    # 严重等差前复权畸变阈值 = 涨跌停上限 × 1.25（主板 >12.5%、双创 >25%）
+    severe_lim = _daily_limit_for(code, name) * 1.25
+    bad_idx = -1
+    for i in range(1, len(clean)):
+        p0 = float(clean[i - 1][1])
+        p1 = float(clean[i][1])
+        if p0 > 0 and abs(p1 / p0 - 1.0) > severe_lim:
+            bad_idx = i
+    if bad_idx >= 0:
+        return clean[bad_idx + 1:]
+    return clean
 
 # 常驻 worker 进程内轻量内存缓存（仅缓存当天已落盘的历史静态数据；实时价每次现拉绝不缓存）
 _MEM_MOD = sys.modules.setdefault(
@@ -289,7 +354,7 @@ def _is_excluded_industry(code, name):
 
 def fetch_sina_etf_universe(max_pages=5, page_size=80, max_industry=85):
     """从新浪场内 ETF 实时榜单按成交额降序获取高流动性 A 股纯行业 ETF，按天缓存。"""
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = bj_now().strftime("%Y-%m-%d")
     mem_uni = _MEM.get("universe")
     if mem_uni and mem_uni[0] == today:
         return mem_uni[1], mem_uni[2]
@@ -382,7 +447,7 @@ def _tencent_fetch_slice(symbol, start_str=None, end_str=None, count=640, timeou
 
 def _fetch_full_history(symbol, start_year=2019):
     """按 2.2 年一段分页拉取自 start_year-06-01 至今的完整前复权日线。"""
-    now = datetime.now()
+    now = bj_now()
     slices = []
     cur = datetime(start_year, 6, 1)
     while cur <= now:
@@ -413,18 +478,27 @@ def _update_one_kline(symbol, old_entry, today_str):
         return symbol, old_entry, False
 
     if len(old_rows) >= 120:
-        # 增量拉最近 30 天，检查重叠日是否有除权偏移
+        # 增量拉最近 30 天，检查新旧区间是否衔接且重叠日无除权偏移
         try:
             recent = _tencent_fetch_slice(symbol, count=30, timeout=6)
             if recent:
                 old_map = {r[0]: r for r in old_rows}
+                old_last_day = old_rows[-1][0]
                 need_full = False
-                for r in recent[:15]:
-                    if r[0] in old_map:
-                        prev_c = old_map[r[0]][1]
-                        if prev_c > 0 and abs(r[1] / prev_c - 1.0) > 0.003:
-                            need_full = True
-                            break
+                overlap = 0
+                if recent[0][0] > old_last_day:
+                    # 停机/断更超过 30 个交易日，新旧数据出现缺口 -> 必须全量重拉补齐
+                    need_full = True
+                else:
+                    for r in recent[:15]:
+                        if r[0] in old_map:
+                            overlap += 1
+                            prev_c = old_map[r[0]][1]
+                            if prev_c > 0 and abs(r[1] / prev_c - 1.0) > 0.003:
+                                need_full = True
+                                break
+                    if overlap == 0:
+                        need_full = True
                 if not need_full:
                     for r in recent:
                         old_map[r[0]] = r
@@ -461,7 +535,7 @@ def _save_tail_cache(today_str, full_cache, etf_metas):
 
 def sync_all_klines(etf_metas):
     """并行同步全部核心 + 行业 ETF 的历史前复权日线（持久化落盘，单日仅同步一次）。"""
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = bj_now().strftime("%Y-%m-%d")
     cache = _read_json(KLINE_CACHE_FILE)
     if not isinstance(cache, dict):
         cache = {}
@@ -495,7 +569,7 @@ def sync_all_klines(etf_metas):
 
 def load_kline_tail_fast(etf_metas):
     """热请求直读进程内存 / 350KB 尾部缓存，避免每次重读 4.2MB 多年全量 K 线。"""
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = bj_now().strftime("%Y-%m-%d")
     core_syms = [f"{m['market']}{m['code']}" for m in CORE_POOL]
 
     mem_tail = _MEM.get("tail")
@@ -1277,6 +1351,10 @@ def build_broad_board(feats, idx, rt_map, name_map):
         if f is None:
             continue
         p = float(f["arr"][idx])
+        if not math.isfinite(p):
+            valid_arr = f["arr"][: idx + 1]
+            valid_arr = valid_arr[np.isfinite(valid_arr)]
+            p = float(valid_arr[-1]) if len(valid_arr) else 0.0
         ann25 = f["ann25"][idx]
         r2 = f["r2_25"][idx]
         ann15 = f["ann15"][idx]
@@ -1317,22 +1395,24 @@ def build_broad_board(feats, idx, rt_map, name_map):
 
         rt = rt_map.get(code) or {}
         chg = rt.get("change_pct")
-        if chg is None and idx > 0 and f["arr"][idx - 1] > 0:
-            chg = round((p / float(f["arr"][idx - 1]) - 1.0) * 100.0, 2)
+        if chg is None and idx > 0 and p > 0:
+            prev_p = float(f["arr"][idx - 1])
+            if math.isfinite(prev_p) and prev_p > 0:
+                chg = _safe_round((p / prev_p - 1.0) * 100.0, 2)
 
         rows.append({
             "code": code,
             "name": name_map.get(code, code),
-            "price": round(p, 3),
-            "changePct": chg,
-            "ann25": round(float(ann25) * 100.0, 1) if not np.isnan(ann25) else None,
-            "ann15": round(float(ann15) * 100.0, 1) if not np.isnan(ann15) else None,
-            "r2": round(float(r2), 3) if not np.isnan(r2) else None,
-            "effVol": round(float(eff_v) * 100.0, 1) if not np.isnan(eff_v) else None,
-            "dropLimit": round(drop_lim * 100.0, 1),
-            "allocStd": round(alloc_std * 100.0, 1),
-            "scoreStd": round(float(sc_std), 3) if sc_std is not None else None,
-            "scoreAgg": round(float(sc_agg), 3) if sc_agg is not None else None,
+            "price": _safe_round(p, 3, default=0.0),
+            "changePct": _safe_round(chg, 2),
+            "ann25": _safe_round(ann25 * 100.0, 1) if not np.isnan(ann25) else None,
+            "ann15": _safe_round(ann15 * 100.0, 1) if not np.isnan(ann15) else None,
+            "r2": _safe_round(r2, 3) if not np.isnan(r2) else None,
+            "effVol": _safe_round(eff_v * 100.0, 1) if not np.isnan(eff_v) else None,
+            "dropLimit": _safe_round(drop_lim * 100.0, 1, default=3.0),
+            "allocStd": _safe_round(alloc_std * 100.0, 1, default=0.0),
+            "scoreStd": _safe_round(sc_std, 3),
+            "scoreAgg": _safe_round(sc_agg, 3),
             "status": status,
         })
 
@@ -1453,7 +1533,7 @@ def compute_action_diff(cur_holdings, rec_holdings, name_map):
 
 def main():
     t0 = time.time()
-    now = datetime.now()
+    now = bj_now()
 
     # 1. 构建全市场 ETF 列表（核心 6 宽基 + 防御/锚点 + 新浪实时全市场纯行业）
     industry_items, uni_source = fetch_sina_etf_universe()
@@ -1482,7 +1562,8 @@ def main():
         for m in all_metas:
             code = m["code"]
             sym = f"{m['market']}{code}"
-            rows = rows_by_sym.get(sym) or []
+            raw_rows = rows_by_sym.get(sym) or []
+            rows = _sanitize_qfq_rows(code, m["name"], raw_rows)
             if not rows:
                 continue
             c_dict = {}
@@ -1516,27 +1597,34 @@ def main():
         }, ensure_ascii=False))
         return
 
-    # 切分：live_idx = 最新交易日（盘中即今日实时；盘后/休市即最近交易日）
-    #       prev_confirmed_date = 紧邻 live_idx 的上一个完整交易日（历史回测与昨日确认持仓的终点）
+    # 交易时段状态判断（全部基于北京时间 UTC+8）
     live_idx_use = len(c_live) - 1
     live_day_str = c_live.index[live_idx_use].strftime("%Y-%m-%d")
-    prev_confirmed_date = c_live.index[max(0, live_idx_use - 1)].strftime("%Y-%m-%d")
-
-    # 交易时段状态判断
     today_str = now.strftime("%Y-%m-%d")
     hm = now.hour * 100 + now.minute
-    is_trading_day = (live_day_str == today_str) and (now.weekday() < 5)
+    is_weekday = now.weekday() < 5
+    is_trading_day = (live_day_str == today_str) and is_weekday
     in_session = is_trading_day and ((930 <= hm <= 1130) or (1300 <= hm <= 1500))
+    is_lunch_break = is_trading_day and (1130 < hm < 1300)
+    # 关键：仅当最后一根是「今日尚未收盘的实时价」（含午休 11:30~13:00 及 9:15~9:30 集合竞价）时，
+    # 确认持仓与回测终点才退回前一个交易日；15:00 收盘后、次日盘前、周末最后一根已是完整收盘日！
+    is_live_open = is_trading_day and (hm < 1500)
+
     if in_session:
         market_status = "盘中实时计算"
-    elif is_trading_day and hm < 930:
-        market_status = "盘前待开盘"
-    elif is_trading_day and hm > 1500:
+    elif is_lunch_break:
+        market_status = "午休 · 实时试算"
+    elif is_weekday and hm < 930:
+        market_status = f"盘前待开盘 · 上日 {live_day_str}"
+    elif is_trading_day and hm >= 1500:
         market_status = "今日已收盘"
     else:
         market_status = f"休市 · 最新交易日 {live_day_str}"
 
-    # 4. 优先命中内存 / 磁盘历史回测缓存（命中时单日实盘特征仅需 ~3ms，总耗时 ~200ms！）
+    prev_idx_local = max(0, live_idx_use - 1) if is_live_open else live_idx_use
+    prev_confirmed_date = c_live.index[prev_idx_local].strftime("%Y-%m-%d")
+
+    # 4. 优先命中内存 / 磁盘历史回测缓存（命中时单日实盘特征仅需 ~3ms，总耗时 ~120ms！）
     mem_bt = _MEM.get("bt")
     if mem_bt and mem_bt[0] == prev_confirmed_date:
         bt_cached = mem_bt[1]
@@ -1568,7 +1656,7 @@ def main():
                 "data": None,
             }, ensure_ascii=False))
             return
-        full_prev_idx = max(0, len(close_df) - 2)
+        full_prev_idx = max(0, len(close_df) - 2) if is_live_open else (len(close_df) - 1)
         feats_full = precompute_features(close_df, money_wan_df)
         bt_data = run_historical_backtests(
             close_df.iloc[: full_prev_idx + 1],
@@ -1588,9 +1676,30 @@ def main():
         live_corr_lookup = {(b, c): v for b, c, v in (lp_cached.get("corrLookup") or [])}
         live_avg_m = lp_cached.get("avgMoney") or {}
     else:
+        pool_end_pos = len(c_live) - 1 if is_live_open else len(c_live)
         live_pool_map, live_corr_lookup, live_avg_m = discover_dynamic_pools_at(
-            c_live.pct_change(), m_live, len(c_live) - 1, industry_codes, name_map
+            c_live.pct_change(), m_live, pool_end_pos, industry_codes, name_map
         )
+
+    def _safe_price_and_chg(code):
+        f_c = feats_live.get(code)
+        p_val = None
+        if f_c is not None:
+            raw_p = float(f_c["arr"][live_idx_use])
+            if math.isfinite(raw_p):
+                p_val = raw_p
+            else:
+                v_arr = f_c["arr"][: live_idx_use + 1]
+                v_arr = v_arr[np.isfinite(v_arr)]
+                if len(v_arr):
+                    p_val = float(v_arr[-1])
+        rt = rt_map.get(code) or {}
+        chg = rt.get("change_pct")
+        if chg is None and f_c is not None and p_val is not None and live_idx_use > 0:
+            prev_p = float(f_c["arr"][live_idx_use - 1])
+            if math.isfinite(prev_p) and prev_p > 0:
+                chg = (p_val / prev_p - 1.0) * 100.0
+        return _safe_round(p_val, 3, default=0.0), _safe_round(chg, 2)
 
     versions_out = []
     for ver in VERSIONS:
@@ -1600,46 +1709,61 @@ def main():
         cur_holdings = []
         for item in raw_cur:
             c = item["code"]
-            f_c = feats_live.get(c)
-            p_now = float(f_c["arr"][live_idx_use]) if f_c is not None else None
-            rt = rt_map.get(c) or {}
-            chg = rt.get("change_pct")
-            if chg is None and f_c is not None and p_now is not None and live_idx_use > 0 and f_c["arr"][live_idx_use - 1] > 0:
-                chg = round((p_now / float(f_c["arr"][live_idx_use - 1]) - 1.0) * 100.0, 2)
+            p_clean, chg_clean = _safe_price_and_chg(c)
             enriched = dict(item)
-            if p_now is not None and not np.isnan(p_now):
-                enriched["price"] = round(p_now, 3)
-            if chg is not None:
-                enriched["changePct"] = chg
+            if p_clean is not None and p_clean > 0:
+                enriched["price"] = p_clean
+            if chg_clean is not None:
+                enriched["changePct"] = chg_clean
             cur_holdings.append(enriched)
 
-        rec_w, rec_meta = evaluate_day_signal(
-            feats_live, live_idx_use, ver, live_pool_map if ver["enable_board_proxy"] else None
-        )
-        rec_holdings = []
-        for c, w in sorted(rec_w.items(), key=lambda kv: (kv[0] in (BOND_CODE, CASH_CODE), -kv[1])):
-            mm = rec_meta.get(c) or {}
-            sb = mm.get("source_board")
-            f_c = feats_live.get(c)
-            p_now = float(f_c["arr"][live_idx_use]) if f_c is not None else 0.0
-            rt = rt_map.get(c) or {}
-            chg = rt.get("change_pct")
-            if chg is None and f_c is not None and live_idx_use > 0 and f_c["arr"][live_idx_use - 1] > 0:
-                chg = round((p_now / float(f_c["arr"][live_idx_use - 1]) - 1.0) * 100.0, 2)
-            rec_holdings.append({
-                "code": c,
-                "name": name_map.get(c, c),
-                "weight": round(w * 100.0, 1),
-                "price": round(p_now, 3),
-                "changePct": chg,
-                "isDefensive": c in (BOND_CODE, CASH_CODE),
-                "sourceBoard": sb,
-                "sourceBoardName": name_map.get(sb, sb) if sb else None,
-                "proxyRet40": mm.get("proxy_ret40"),
-                "proxyScore": mm.get("proxy_score"),
-            })
-
-        action = compute_action_diff(cur_holdings, rec_holdings, name_map)
+        if is_live_open:
+            # 盘中（含午休）：拿最新实时价试算今日预计推荐，并与昨日确认持仓做差异对比
+            rec_w, rec_meta = evaluate_day_signal(
+                feats_live, live_idx_use, ver, live_pool_map if ver["enable_board_proxy"] else None
+            )
+            rec_holdings = []
+            for c, w in sorted(rec_w.items(), key=lambda kv: (kv[0] in (BOND_CODE, CASH_CODE), -kv[1])):
+                mm = rec_meta.get(c) or {}
+                sb = mm.get("source_board")
+                p_clean, chg_clean = _safe_price_and_chg(c)
+                rec_holdings.append({
+                    "code": c,
+                    "name": name_map.get(c, c),
+                    "weight": _safe_round(w * 100.0, 1, default=0.0),
+                    "price": p_clean,
+                    "changePct": chg_clean,
+                    "isDefensive": c in (BOND_CODE, CASH_CODE),
+                    "sourceBoard": sb,
+                    "sourceBoardName": name_map.get(sb, sb) if sb else None,
+                    "proxyRet40": _safe_round(mm.get("proxy_ret40"), 2),
+                    "proxyScore": _safe_round(mm.get("proxy_score"), 3),
+                })
+            action = compute_action_diff(cur_holdings, rec_holdings, name_map)
+        else:
+            # 收盘后 / 盘前 / 周末：最新交易日已收盘确认，推荐持仓与确认持仓保持完全一致
+            rec_holdings = [
+                {
+                    "code": h["code"],
+                    "name": h["name"],
+                    "weight": h["weight"],
+                    "price": h.get("price", 0.0),
+                    "changePct": h.get("changePct"),
+                    "isDefensive": h["isDefensive"],
+                    "sourceBoard": h.get("sourceBoard"),
+                    "sourceBoardName": h.get("sourceBoardName"),
+                    "proxyRet40": h.get("proxyRet40"),
+                    "proxyScore": h.get("proxyScore"),
+                }
+                for h in cur_holdings
+            ]
+            action = {
+                "type": "hold",
+                "label": "收盘确认" if (is_trading_day and hm >= 1500) else "休市持仓",
+                "changed": False,
+                "summary": f"最新交易日 {live_day_str} 已收盘确认当前持仓，下个交易日 09:30 开盘后自动按实时价试算。",
+                "orders": [],
+            }
 
         versions_out.append({
             "key": vkey,
@@ -1679,7 +1803,7 @@ def main():
         "message": "success",
         "data": {
             "meta": {
-                "timestamp": now.isoformat(),
+                "timestamp": now.strftime("%Y-%m-%dT%H:%M:%S+08:00"),
                 "quoteDate": live_day_str,
                 "quoteTime": quote_time,
                 "prevConfirmedDate": prev_confirmed_date,
@@ -1691,7 +1815,7 @@ def main():
                 "industryCount": len(industry_codes),
                 "backtestStart": (bt_data or {}).get("startDate", BACKTEST_START_DATE),
                 "backtestAsOf": prev_confirmed_date,
-                "backtestNote": "历史回测截至上一交易日收盘（公网免费接口无多年 14:20 分钟线，按前复权日收盘价近似 14:20 执行，双边万二费率）；当日推荐按此刻实时价重算，建议每日 14:20 刷新执行。",
+                "backtestNote": "历史回测截至最新已收盘交易日（公网免费接口无多年 14:20 分钟线，按前复权日收盘价近似 14:20 执行，双边万二费率）；交易日盘中自动按此刻实时价试算，建议每日 14:20 刷新执行。",
                 "costMs": cost_ms,
             },
             "versions": versions_out,
@@ -1705,7 +1829,7 @@ def main():
             },
         },
     }
-    print(json.dumps(payload, ensure_ascii=False))
+    print(json.dumps(_sanitize_json(payload), ensure_ascii=False, allow_nan=False))
 
 
 if __name__ == "__main__":

@@ -427,6 +427,7 @@ export default function AiRotationCard({
   const visibleTrades = showAllTrades ? trades : trades.slice(0, 6);
   const poolItems = dynamicPools?.[activePool] || [];
   const visiblePoolItems = showAllPool ? poolItems : poolItems.slice(0, 6);
+  const isSettledClose = meta.prevConfirmedDate === meta.quoteDate;
 
   return (
     <div className="space-y-3">
@@ -462,12 +463,12 @@ export default function AiRotationCard({
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 items-stretch">
-            {/* 左：昨日确认持仓 */}
+            {/* 左：确认持仓 */}
             <div className="bg-slate-50 border border-slate-200/70 rounded-lg p-2.5 sm:p-3 flex flex-col justify-between">
               <div>
                 <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1">
                   <span className="font-semibold text-slate-600">
-                    当前持仓（昨日确认）
+                    {isSettledClose ? '当前持仓（收盘确认）' : '当前持仓（昨日确认）'}
                   </span>
                   <span>{meta.prevConfirmedDate.slice(5)}</span>
                 </div>
@@ -490,15 +491,17 @@ export default function AiRotationCard({
               </p>
             </div>
 
-            {/* 右：今日实时预计推荐 */}
+            {/* 右：今日实时预计推荐 / 收盘确认状态 */}
             <div className={`rounded-lg p-2.5 sm:p-3 flex flex-col justify-between ${actStyle.box}`}>
               <div>
                 <div className="flex items-center justify-between text-[11px] mb-1">
                   <span className="font-semibold text-slate-700 flex items-center gap-1">
                     <ArrowRight className="w-3.5 h-3.5 text-slate-500" />
-                    今日预计推荐
+                    {isSettledClose ? '最新收盘持仓' : '今日预计推荐'}
                   </span>
-                  <span className="text-slate-500">14:20 执行参考</span>
+                  <span className="text-slate-500">
+                    {isSettledClose ? '盘中 14:20 执行' : '14:20 执行参考'}
+                  </span>
                 </div>
                 {version.recommendedHoldings.length > 0 ? (
                   <div className="divide-y divide-slate-200/60">
@@ -547,7 +550,9 @@ export default function AiRotationCard({
                 </div>
               ) : (
                 <p className="mt-1.5 pt-1.5 border-t border-slate-200/60 text-[11px] text-slate-500">
-                  与昨日持仓一致（未超 10% 漂移死区），继续持有
+                  {isSettledClose
+                    ? version.action.summary
+                    : '与昨日持仓一致（未超 10% 漂移死区），继续持有'}
                 </p>
               )}
             </div>
