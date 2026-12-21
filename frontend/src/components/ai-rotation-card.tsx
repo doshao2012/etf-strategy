@@ -166,7 +166,7 @@ function HoldingRow({
         <div className="flex items-center gap-2.5 flex-wrap mt-0.5 text-[11px] text-slate-500">
           {h.price !== undefined && h.price !== null && (
             <span className="font-mono text-slate-600">
-              ¥{h.price.toFixed(3)}
+              {h.price.toFixed(3)}
             </span>
           )}
           {h.changePct !== undefined && h.changePct !== null && (
@@ -581,7 +581,553 @@ export default function AiRotationCard({
         </CardContent>
       </Card>
 
-      {/* ==================== 2. 历史回测（非实时 · 截至昨日收盘） ==================== */}
+      {/* ==================== 2. 实时底层打分雷达（跟随当前版本联动） ==================== */}
+      <Card className="py-0 gap-0 bg-white border border-slate-200 shadow-sm">
+        <CardContent className="p-3 sm:p-4 space-y-4">
+          {/* 第0层：牛市非双创宽基外卡（极简克制版 · 月初判定 · 只加入不替换） */}
+          {wildcard && (
+            <div
+              className={`rounded-lg border p-2.5 sm:p-3 ${
+                wildcard.activeCode
+                  ? 'bg-amber-50/70 border-amber-200'
+                  : 'bg-slate-50/80 border-slate-200/80'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <Zap
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      wildcard.activeCode ? 'text-amber-600' : 'text-slate-400'
+                    }`}
+                  />
+                  <span className="text-xs font-semibold text-slate-800">
+                    第0层 · 牛市宽基外卡
+                  </span>
+                  {wildcard.activeCode ? (
+                    <span className="px-1.5 py-0.2 text-[10px] rounded bg-amber-500 text-white font-semibold">
+                      外卡激活 · {wildcard.activeName}
+                    </span>
+                  ) : (
+                    <span className="px-1.5 py-0.2 text-[10px] rounded bg-slate-200/80 text-slate-600 font-medium">
+                      待机 · 维持双创池
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                  <span className="hidden sm:inline">
+                    {wildcard.preset} · {wildcard.mode} · {wildcard.freq}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowWildcardDetail((v) => !v)}
+                    className="inline-flex items-center gap-0.5 text-indigo-600 hover:text-indigo-700 font-medium"
+                  >
+                    {showWildcardDetail ? '收起' : '5宽基对照'}
+                    {showWildcardDetail ? (
+                      <ChevronUp className="w-3 h-3" />
+                    ) : (
+                      <ChevronDown className="w-3 h-3" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-1.5 flex items-center gap-x-3 gap-y-1 flex-wrap text-[11px] text-slate-600">
+                <span className="inline-flex items-center gap-1">
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      wildcard.liveCheck.isBull ? 'bg-red-500' : 'bg-slate-400'
+                    }`}
+                  />
+                  沪深300
+                  {wildcard.liveCheck.isBull ? '站上MA60/120(牛市)' : '未站稳MA60/120(非牛市)'}
+                </span>
+                {wildcard.liveCheck.leaderName && wildcard.liveCheck.bestGrowthName && (
+                  <span className="font-mono text-[11px]">
+                    领头非双创 {wildcard.liveCheck.leaderName.replace('ETF', '')}{' '}
+                    <b className={pctColor(wildcard.liveCheck.leaderRet60)}>
+                      {signedPct(wildcard.liveCheck.leaderRet60, 1)}
+                    </b>
+                    {' vs 双创 '}
+                    {wildcard.liveCheck.bestGrowthName.replace('ETF', '')}{' '}
+                    <b className={pctColor(wildcard.liveCheck.bestGrowthRet60)}>
+                      {signedPct(wildcard.liveCheck.bestGrowthRet60, 1)}
+                    </b>
+                    {wildcard.liveCheck.leadMargin !== null && (
+                      <span className="text-slate-400 ml-1">
+                        (差 {signedPct(wildcard.liveCheck.leadMargin, 1)})
+                      </span>
+                    )}
+                  </span>
+                )}
+              </div>
+
+              {showWildcardDetail && (
+                <div className="mt-2 pt-2 border-t border-slate-200/70 space-y-2">
+                  <p className="text-[11px] text-slate-500 leading-relaxed">
+                    触发条件：月初首个交易日判定（最近判定日 {wildcard.evalDate}），沪深300 &gt; MA60 且 &gt; MA120，且 5 大非双创宽基中最强者近 {wildcard.lookback} 日涨幅 ≥ +{wildcard.minRetPct}% 并领先最强双创 ≥ +{wildcard.marginPct}% 时，临时加入第一层与双创同场竞争。
+                  </p>
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+                    {wildcard.liveCheck.candidates.map((c) => {
+                      const isAct = wildcard.activeCode === c.code;
+                      return (
+                        <div
+                          key={c.code}
+                          className={`rounded px-2 py-1.5 border text-[11px] ${
+                            isAct
+                              ? 'bg-amber-100/70 border-amber-300'
+                              : 'bg-white border-slate-200/80'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1">
+                            <span className="font-semibold text-slate-700 truncate">
+                              {c.name.replace('ETF', '')}
+                            </span>
+                            <span className="text-[10px] font-mono text-slate-400">
+                              {c.code}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 flex items-center justify-between font-mono">
+                            <span className={`font-semibold ${pctColor(c.ret60)}`}>
+                              {signedPct(c.ret60, 1)}
+                            </span>
+                            <span className="text-[10px] text-slate-400">
+                              差{signedPct(c.vsGrowth, 1)}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 第一层：核心宽基（默认6只，外卡激活时7只） */}
+          <div>
+            <div className="flex items-center justify-between flex-wrap gap-1.5 mb-2">
+              <div className="flex items-center gap-1.5">
+                <Radar className="w-4 h-4 text-indigo-600" />
+                <h3 className="font-semibold text-slate-800 text-sm">
+                  {usesProxy ? '第一层 · ' : ''}{boardRows.length}只核心宽基打分
+                </h3>
+              </div>
+              <span className="text-[11px] text-slate-400">
+                R² ≥ {version.params.r2Floor.toFixed(2)} ·{' '}
+                {version.params.volTarget
+                  ? `控波 ${(version.params.volTarget * 100).toFixed(0)}%`
+                  : '满仓不控波'}
+              </span>
+            </div>
+
+            {/* 移动端紧凑双行列表（零横向滚动） */}
+            <div className="sm:hidden divide-y divide-slate-100">
+              {boardRows.map((r, idx) => {
+                const isTop = idx === 0 && r.activeScore !== null;
+                return (
+                  <div
+                    key={`m-${r.code}`}
+                    className={`py-2 px-1.5 rounded ${isTop ? theme.softBg : ''}`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-xs font-semibold text-slate-800 truncate">
+                          {r.name}
+                        </span>
+                        <span className="text-[10px] font-mono text-slate-400">
+                          {r.code}
+                        </span>
+                        {r.isWildcard && (
+                          <span className="px-1 text-[9px] rounded bg-amber-500 text-white font-semibold shrink-0">
+                            外卡
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {r.activeScore !== null && (
+                          <span className={`text-xs font-bold font-mono ${theme.text}`}>
+                            {r.activeScore.toFixed(2)}分
+                            <span className="text-[10px] text-slate-400 font-normal ml-1">
+                              ({r.activeAlloc.toFixed(0)}%)
+                            </span>
+                          </span>
+                        )}
+                        <span
+                          className={`px-1.5 py-0.2 text-[10px] rounded font-medium ${statusBadgeClass(r.displayStatus)}`}
+                        >
+                          {r.displayStatus}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 mt-1">
+                      <span>
+                        {r.price.toFixed(3)}{' '}
+                        <span className={pctColor(r.changePct)}>
+                          {signedPct(r.changePct, 2)}
+                        </span>
+                      </span>
+                      <span className="flex items-center gap-2">
+                        <span>
+                          25d{' '}
+                          <b className={`font-medium ${pctColor(r.ann25)}`}>
+                            {signedPct(r.ann25, 0)}
+                          </b>
+                        </span>
+                        <span>
+                          15d{' '}
+                          <b className={`font-medium ${pctColor(r.ann15)}`}>
+                            {signedPct(r.ann15, 0)}
+                          </b>
+                        </span>
+                        <span>
+                          R² {r.r2 !== null ? r.r2.toFixed(2) : '-'}
+                        </span>
+                      </span>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* 桌面端表格 */}
+            <div className="hidden sm:block overflow-x-auto">
+              <table className="w-full text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 text-slate-500">
+                    <th className="py-1.5 px-2 text-left font-medium">标的</th>
+                    <th className="py-1.5 px-2 text-right font-medium">现价 / 今日</th>
+                    <th className="py-1.5 px-2 text-right font-medium">25日年化</th>
+                    <th className="py-1.5 px-2 text-right font-medium">15日年化</th>
+                    <th className="py-1.5 px-2 text-right font-medium">R²</th>
+                    <th className="py-1.5 px-2 text-right font-medium">有效波动</th>
+                    <th className="py-1.5 px-2 text-right font-medium">本版得分</th>
+                    <th className="py-1.5 px-2 text-right font-medium">目标仓位</th>
+                    <th className="py-1.5 px-2 text-center font-medium">状态</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 font-mono">
+                  {boardRows.map((r, idx) => {
+                    const isTop = idx === 0 && r.activeScore !== null;
+                    return (
+                      <tr
+                        key={r.code}
+                        className={
+                          isTop
+                            ? `${theme.softBg}`
+                            : 'hover:bg-slate-50/70'
+                        }
+                      >
+                        <td className="py-1.5 px-2 font-sans whitespace-nowrap">
+                          <span className="font-semibold text-slate-800">
+                            {r.name}
+                          </span>
+                          <span className="text-[11px] text-slate-400 font-mono ml-1.5">
+                            {r.code}
+                          </span>
+                          {r.isWildcard && (
+                            <span className="ml-1.5 px-1.5 py-0.2 text-[10px] rounded bg-amber-500 text-white font-medium">
+                              外卡
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-1.5 px-2 text-right whitespace-nowrap">
+                          <span className="text-slate-700">
+                            {r.price.toFixed(3)}
+                          </span>
+                          <span
+                            className={`ml-1.5 text-[11px] ${pctColor(r.changePct)}`}
+                          >
+                            {signedPct(r.changePct, 2)}
+                          </span>
+                        </td>
+                        <td className={`py-1.5 px-2 text-right ${pctColor(r.ann25)}`}>
+                          {signedPct(r.ann25, 1)}
+                        </td>
+                        <td className={`py-1.5 px-2 text-right ${pctColor(r.ann15)}`}>
+                          {signedPct(r.ann15, 1)}
+                        </td>
+                        <td className="py-1.5 px-2 text-right text-slate-600">
+                          {r.r2 !== null ? r.r2.toFixed(3) : '-'}
+                        </td>
+                        <td className="py-1.5 px-2 text-right text-slate-600">
+                          {r.effVol !== null ? `${r.effVol.toFixed(1)}%` : '-'}
+                        </td>
+                        <td className={`py-1.5 px-2 text-right font-bold ${theme.text}`}>
+                          {r.activeScore !== null ? r.activeScore.toFixed(3) : '-'}
+                        </td>
+                        <td className="py-1.5 px-2 text-right text-slate-600">
+                          {r.activeScore !== null
+                            ? `${r.activeAlloc.toFixed(0)}%`
+                            : '-'}
+                        </td>
+                        <td className="py-1.5 px-2 text-center font-sans whitespace-nowrap">
+                          <span
+                            className={`px-1.5 py-0.5 text-[10px] rounded font-medium ${statusBadgeClass(r.displayStatus)}`}
+                          >
+                            {r.displayStatus}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* 第一层打分口径简明说明 */}
+            <div className="mt-2.5 rounded-md bg-slate-50/90 border border-slate-100 px-2.5 py-2 text-[11px] text-slate-500 leading-relaxed space-y-0.5">
+              <p>
+                <b className="text-slate-600 font-medium">25d / 15d</b>：近 25 / 15 交易日对数价线性加权（近期权重 1→2）回归年化斜率，要求{' '}
+                <span className="font-mono text-slate-600">25d &gt; 0</span> 且{' '}
+                <span className="font-mono text-slate-600">15d ≥ 0</span>（国债除外）防阴跌。
+              </p>
+              <p>
+                <b className="text-slate-600 font-medium">R² 与风控</b>：25 日趋势拟合平滑度（本版要求{' '}
+                <span className="font-mono text-slate-600">
+                  R² ≥ {version.params.r2Floor.toFixed(2)}
+                </span>
+                ），同时剔除近 3 日单日暴跌超动态阈值标的。
+              </p>
+              <p>
+                <b className="text-slate-600 font-medium">本版得分</b>：
+                <span className="font-mono text-slate-600">
+                  {version.params.volTarget
+                    ? '(仓位 × 25d年化) / √(仓位 × 有效波动)'
+                    : '25d年化 / √有效波动'}
+                </span>
+                （有效波动取近 10/20 日较大值
+                {version.params.volTarget
+                  ? `，超 ${(version.params.volTarget * 100).toFixed(0)}% 按比例缩仓`
+                  : '，满仓不缩仓'}
+                ，得分高者胜出）。
+              </p>
+            </div>
+          </div>
+
+          {/* 第二层：仅在均衡版 / 激进版（开启行业发现）时展示 */}
+          {usesProxy && (
+            <div className="pt-3 border-t border-slate-100">
+              <div className="flex items-center justify-between flex-wrap gap-2 mb-2">
+                <div>
+                  <h3 className="font-semibold text-slate-800 text-sm">
+                    第二层 · 动态行业子池（40日选强）
+                  </h3>
+                  <p className="text-[11px] text-slate-400">
+                    全市场 {meta.industryCount} 只纯行业 ETF · 120日相关性归属
+                  </p>
+                </div>
+                <div className="flex items-center bg-slate-100 rounded-md p-0.5 flex-wrap">
+                  {poolTabs.map((t) => {
+                    const list =
+                      t.key === 'wildcard'
+                        ? dynamicPools?.wildcard?.items || []
+                        : dynamicPools?.[t.key] || [];
+                    const okCnt = list.filter((it) => it.status === '合格').length;
+                    return (
+                      <button
+                        key={t.key}
+                        type="button"
+                        onClick={() => {
+                          setActivePool(t.key);
+                          setShowAllPool(false);
+                        }}
+                        className={`px-2 py-0.5 text-[11px] rounded transition-colors ${
+                          effectivePoolKey === t.key
+                            ? 'bg-white text-indigo-600 font-semibold shadow-xs'
+                            : 'text-slate-500 hover:text-slate-700'
+                        }`}
+                      >
+                        {t.label.replace('子池', '')}
+                        <span className="text-[10px] ml-0.5 opacity-70">
+                          ({okCnt})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 移动端紧凑双行列表 */}
+              <div className="sm:hidden divide-y divide-slate-100">
+                {visiblePoolItems.map((it, idx) => {
+                  const isWinner = idx === 0 && it.status === '合格';
+                  return (
+                    <div
+                      key={`mp-${it.code}`}
+                      className={`py-2 px-1.5 rounded ${isWinner ? 'bg-indigo-50/60' : ''}`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1 min-w-0">
+                          <span className="text-[10px] font-mono text-slate-400 w-3.5">
+                            {idx + 1}
+                          </span>
+                          <span className="text-xs font-semibold text-slate-800 truncate">
+                            {it.name}
+                          </span>
+                          <span className="text-[10px] font-mono text-slate-400">
+                            {it.code}
+                          </span>
+                          {isWinner && (
+                            <span className="px-1 text-[9px] rounded bg-indigo-600 text-white shrink-0">
+                              首选
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <span className="text-xs font-bold font-mono text-indigo-700">
+                            {it.score40 !== null ? it.score40.toFixed(2) : '-'}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.2 text-[10px] rounded font-medium ${statusBadgeClass(it.status)}`}
+                          >
+                            {it.status}
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 mt-1 pl-4">
+                        <span>
+                          {it.price.toFixed(3)}{' '}
+                          <span className={pctColor(it.changePct)}>
+                            {signedPct(it.changePct, 2)}
+                          </span>
+                        </span>
+                        <span className="flex items-center gap-2">
+                          <span>
+                            40d{' '}
+                            <b className={`font-medium ${pctColor(it.ret40)}`}>
+                              {signedPct(it.ret40, 1)}
+                            </b>
+                          </span>
+                          <span>
+                            相关 {it.corr120 !== null ? it.corr120.toFixed(2) : '-'}
+                          </span>
+                          <span>{it.avgMoneyYi.toFixed(1)}亿</span>
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* 桌面端表格 */}
+              <div className="hidden sm:block overflow-x-auto">
+                <table className="w-full text-xs border-collapse">
+                  <thead>
+                    <tr className="border-b border-slate-200 text-slate-500">
+                      <th className="py-1.5 px-2 text-left font-medium w-8">#</th>
+                      <th className="py-1.5 px-2 text-left font-medium">行业 ETF</th>
+                      <th className="py-1.5 px-2 text-right font-medium">现价 / 今日</th>
+                      <th className="py-1.5 px-2 text-right font-medium">40日涨幅</th>
+                      <th className="py-1.5 px-2 text-right font-medium">15日年化</th>
+                      <th className="py-1.5 px-2 text-right font-medium">相关性</th>
+                      <th className="py-1.5 px-2 text-right font-medium">均额(亿)</th>
+                      <th className="py-1.5 px-2 text-right font-medium">40日得分</th>
+                      <th className="py-1.5 px-2 text-center font-medium">状态</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 font-mono">
+                    {visiblePoolItems.map((it, idx) => {
+                      const isWinner = idx === 0 && it.status === '合格';
+                      return (
+                        <tr
+                          key={it.code}
+                          className={
+                            isWinner
+                              ? 'bg-indigo-50/50'
+                              : 'hover:bg-slate-50/70'
+                          }
+                        >
+                          <td className="py-1.5 px-2 text-slate-400">{idx + 1}</td>
+                          <td className="py-1.5 px-2 font-sans whitespace-nowrap">
+                            <span className="font-semibold text-slate-800">
+                              {it.name}
+                            </span>
+                            <span className="text-[11px] text-slate-400 font-mono ml-1.5">
+                              {it.code}
+                            </span>
+                            {isWinner && (
+                              <span className="ml-1.5 px-1.5 py-0.2 text-[10px] rounded bg-indigo-600 text-white font-medium">
+                                首选
+                              </span>
+                            )}
+                            {it.isFallback && (
+                              <span className="ml-1.5 px-1.5 py-0.2 text-[10px] rounded bg-slate-200 text-slate-600">
+                                兜底
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-1.5 px-2 text-right whitespace-nowrap">
+                            <span className="text-slate-700">
+                              {it.price.toFixed(3)}
+                            </span>
+                            <span
+                              className={`ml-1.5 text-[11px] ${pctColor(it.changePct)}`}
+                            >
+                              {signedPct(it.changePct, 2)}
+                            </span>
+                          </td>
+                          <td className={`py-1.5 px-2 text-right ${pctColor(it.ret40)}`}>
+                            {signedPct(it.ret40, 1)}
+                          </td>
+                          <td className={`py-1.5 px-2 text-right ${pctColor(it.ann15)}`}>
+                            {signedPct(it.ann15, 1)}
+                          </td>
+                          <td className="py-1.5 px-2 text-right text-slate-600">
+                            {it.corr120 !== null ? it.corr120.toFixed(2) : '-'}
+                          </td>
+                          <td className="py-1.5 px-2 text-right text-slate-600">
+                            {it.avgMoneyYi.toFixed(2)}
+                          </td>
+                          <td className="py-1.5 px-2 text-right font-bold text-indigo-700">
+                            {it.score40 !== null ? it.score40.toFixed(3) : '-'}
+                          </td>
+                          <td className="py-1.5 px-2 text-center font-sans whitespace-nowrap">
+                            <span
+                              className={`px-1.5 py-0.5 text-[10px] rounded font-medium ${statusBadgeClass(it.status)}`}
+                            >
+                              {it.status}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+
+              <p className="mt-2 text-[11px] text-slate-400 leading-relaxed">
+                口径说明：<span className="font-mono text-slate-500">40d</span> 为近 40 交易日涨幅，
+                <span className="font-mono text-slate-500">40日得分 = 40d涨幅 / √(40日年化波动)</span>
+                （需同时满足 15d ≥ 0、近 3 日无单日跌超 -5% 且近 5 日均额 ≥ 3000 万）。
+              </p>
+
+              {poolItems.length > 6 && (
+                <div className="mt-2 text-center">
+                  <button
+                    type="button"
+                    onClick={() => setShowAllPool((s) => !s)}
+                    className="text-xs text-indigo-600 hover:text-indigo-700 inline-flex items-center gap-0.5"
+                  >
+                    {showAllPool ? (
+                      <>
+                        收起子池 <ChevronUp className="w-3.5 h-3.5" />
+                      </>
+                    ) : (
+                      <>
+                        查看全部 {poolItems.length} 只候选{' '}
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* ==================== 3. 历史回测（非实时 · 截至昨日收盘） ==================== */}
       <Card className="py-0 gap-0 bg-white border border-slate-200 shadow-sm">
         <CardContent className="p-3 sm:p-4">
           {/* 标题 + 控制栏 */}
@@ -983,517 +1529,6 @@ export default function AiRotationCard({
             <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" />
             <p className="leading-relaxed">{meta.backtestNote}</p>
           </div>
-        </CardContent>
-      </Card>
-
-      {/* ==================== 3. 实时底层打分雷达（跟随当前版本联动） ==================== */}
-      <Card className="py-0 gap-0 bg-white border border-slate-200 shadow-sm">
-        <CardContent className="p-3 sm:p-4 space-y-4">
-          {/* 第0层：牛市非双创宽基外卡（极简克制版 · 月初判定 · 只加入不替换） */}
-          {wildcard && (
-            <div
-              className={`rounded-lg border p-2.5 sm:p-3 ${
-                wildcard.activeCode
-                  ? 'bg-amber-50/70 border-amber-200'
-                  : 'bg-slate-50/80 border-slate-200/80'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <Zap
-                    className={`w-3.5 h-3.5 shrink-0 ${
-                      wildcard.activeCode ? 'text-amber-600' : 'text-slate-400'
-                    }`}
-                  />
-                  <span className="text-xs font-semibold text-slate-800">
-                    第0层 · 牛市宽基外卡
-                  </span>
-                  {wildcard.activeCode ? (
-                    <span className="px-1.5 py-0.2 text-[10px] rounded bg-amber-500 text-white font-semibold">
-                      外卡激活 · {wildcard.activeName}
-                    </span>
-                  ) : (
-                    <span className="px-1.5 py-0.2 text-[10px] rounded bg-slate-200/80 text-slate-600 font-medium">
-                      待机 · 维持双创池
-                    </span>
-                  )}
-                </div>
-                <div className="flex items-center gap-2 text-[11px] text-slate-400">
-                  <span className="hidden sm:inline">
-                    {wildcard.preset} · {wildcard.mode} · {wildcard.freq}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setShowWildcardDetail((v) => !v)}
-                    className="inline-flex items-center gap-0.5 text-indigo-600 hover:text-indigo-700 font-medium"
-                  >
-                    {showWildcardDetail ? '收起' : '5宽基对照'}
-                    {showWildcardDetail ? (
-                      <ChevronUp className="w-3 h-3" />
-                    ) : (
-                      <ChevronDown className="w-3 h-3" />
-                    )}
-                  </button>
-                </div>
-              </div>
-
-              <div className="mt-1.5 flex items-center gap-x-3 gap-y-1 flex-wrap text-[11px] text-slate-600">
-                <span className="inline-flex items-center gap-1">
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full ${
-                      wildcard.liveCheck.isBull ? 'bg-red-500' : 'bg-slate-400'
-                    }`}
-                  />
-                  沪深300
-                  {wildcard.liveCheck.isBull ? '站上MA60/120(牛市)' : '未站稳MA60/120(非牛市)'}
-                </span>
-                {wildcard.liveCheck.leaderName && wildcard.liveCheck.bestGrowthName && (
-                  <span className="font-mono text-[11px]">
-                    领头非双创 {wildcard.liveCheck.leaderName.replace('ETF', '')}{' '}
-                    <b className={pctColor(wildcard.liveCheck.leaderRet60)}>
-                      {signedPct(wildcard.liveCheck.leaderRet60, 1)}
-                    </b>
-                    {' vs 双创 '}
-                    {wildcard.liveCheck.bestGrowthName.replace('ETF', '')}{' '}
-                    <b className={pctColor(wildcard.liveCheck.bestGrowthRet60)}>
-                      {signedPct(wildcard.liveCheck.bestGrowthRet60, 1)}
-                    </b>
-                    {wildcard.liveCheck.leadMargin !== null && (
-                      <span className="text-slate-400 ml-1">
-                        (差 {signedPct(wildcard.liveCheck.leadMargin, 1)})
-                      </span>
-                    )}
-                  </span>
-                )}
-              </div>
-
-              {showWildcardDetail && (
-                <div className="mt-2 pt-2 border-t border-slate-200/70 space-y-2">
-                  <p className="text-[11px] text-slate-500 leading-relaxed">
-                    触发条件：月初首个交易日判定（最近判定日 {wildcard.evalDate}），沪深300 &gt; MA60 且 &gt; MA120，且 5 大非双创宽基中最强者近 {wildcard.lookback} 日涨幅 ≥ +{wildcard.minRetPct}% 并领先最强双创 ≥ +{wildcard.marginPct}% 时，临时加入第一层与双创同场竞争。
-                  </p>
-                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
-                    {wildcard.liveCheck.candidates.map((c) => {
-                      const isAct = wildcard.activeCode === c.code;
-                      return (
-                        <div
-                          key={c.code}
-                          className={`rounded px-2 py-1.5 border text-[11px] ${
-                            isAct
-                              ? 'bg-amber-100/70 border-amber-300'
-                              : 'bg-white border-slate-200/80'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="font-semibold text-slate-700 truncate">
-                              {c.name.replace('ETF', '')}
-                            </span>
-                            <span className="text-[10px] font-mono text-slate-400">
-                              {c.code}
-                            </span>
-                          </div>
-                          <div className="mt-0.5 flex items-center justify-between font-mono">
-                            <span className={`font-semibold ${pctColor(c.ret60)}`}>
-                              {signedPct(c.ret60, 1)}
-                            </span>
-                            <span className="text-[10px] text-slate-400">
-                              差{signedPct(c.vsGrowth, 1)}
-                            </span>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* 第一层：核心宽基（默认6只，外卡激活时7只） */}
-          <div>
-            <div className="flex items-center justify-between flex-wrap gap-1.5 mb-2">
-              <div className="flex items-center gap-1.5">
-                <Radar className="w-4 h-4 text-indigo-600" />
-                <h3 className="font-semibold text-slate-800 text-sm">
-                  {usesProxy ? '第一层 · ' : ''}{boardRows.length}只核心宽基打分
-                </h3>
-              </div>
-              <span className="text-[11px] text-slate-400">
-                R² ≥ {version.params.r2Floor.toFixed(2)} ·{' '}
-                {version.params.volTarget
-                  ? `控波 ${(version.params.volTarget * 100).toFixed(0)}%`
-                  : '满仓不控波'}
-              </span>
-            </div>
-
-            {/* 移动端紧凑双行列表（零横向滚动） */}
-            <div className="sm:hidden divide-y divide-slate-100">
-              {boardRows.map((r, idx) => {
-                const isTop = idx === 0 && r.activeScore !== null;
-                return (
-                  <div
-                    key={`m-${r.code}`}
-                    className={`py-2 px-1.5 rounded ${isTop ? theme.softBg : ''}`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 min-w-0">
-                        <span className="text-xs font-semibold text-slate-800 truncate">
-                          {r.name}
-                        </span>
-                        <span className="text-[10px] font-mono text-slate-400">
-                          {r.code}
-                        </span>
-                        {r.isWildcard && (
-                          <span className="px-1 text-[9px] rounded bg-amber-500 text-white font-semibold shrink-0">
-                            外卡
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {r.activeScore !== null && (
-                          <span className={`text-xs font-bold font-mono ${theme.text}`}>
-                            {r.activeScore.toFixed(2)}分
-                            <span className="text-[10px] text-slate-400 font-normal ml-1">
-                              ({r.activeAlloc.toFixed(0)}%)
-                            </span>
-                          </span>
-                        )}
-                        <span
-                          className={`px-1.5 py-0.2 text-[10px] rounded font-medium ${statusBadgeClass(r.displayStatus)}`}
-                        >
-                          {r.displayStatus}
-                        </span>
-                      </div>
-                    </div>
-                    <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 mt-1">
-                      <span>
-                        ¥{r.price.toFixed(3)}{' '}
-                        <span className={pctColor(r.changePct)}>
-                          {signedPct(r.changePct, 2)}
-                        </span>
-                      </span>
-                      <span className="flex items-center gap-2">
-                        <span>
-                          25d{' '}
-                          <b className={`font-medium ${pctColor(r.ann25)}`}>
-                            {signedPct(r.ann25, 0)}
-                          </b>
-                        </span>
-                        <span>
-                          15d{' '}
-                          <b className={`font-medium ${pctColor(r.ann15)}`}>
-                            {signedPct(r.ann15, 0)}
-                          </b>
-                        </span>
-                        <span>
-                          R² {r.r2 !== null ? r.r2.toFixed(2) : '-'}
-                        </span>
-                      </span>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {/* 桌面端表格 */}
-            <div className="hidden sm:block overflow-x-auto">
-              <table className="w-full text-xs border-collapse">
-                <thead>
-                  <tr className="border-b border-slate-200 text-slate-500">
-                    <th className="py-1.5 px-2 text-left font-medium">标的</th>
-                    <th className="py-1.5 px-2 text-right font-medium">现价 / 今日</th>
-                    <th className="py-1.5 px-2 text-right font-medium">25日年化</th>
-                    <th className="py-1.5 px-2 text-right font-medium">15日年化</th>
-                    <th className="py-1.5 px-2 text-right font-medium">R²</th>
-                    <th className="py-1.5 px-2 text-right font-medium">有效波动</th>
-                    <th className="py-1.5 px-2 text-right font-medium">本版得分</th>
-                    <th className="py-1.5 px-2 text-right font-medium">目标仓位</th>
-                    <th className="py-1.5 px-2 text-center font-medium">状态</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 font-mono">
-                  {boardRows.map((r, idx) => {
-                    const isTop = idx === 0 && r.activeScore !== null;
-                    return (
-                      <tr
-                        key={r.code}
-                        className={
-                          isTop
-                            ? `${theme.softBg}`
-                            : 'hover:bg-slate-50/70'
-                        }
-                      >
-                        <td className="py-1.5 px-2 font-sans whitespace-nowrap">
-                          <span className="font-semibold text-slate-800">
-                            {r.name}
-                          </span>
-                          <span className="text-[11px] text-slate-400 font-mono ml-1.5">
-                            {r.code}
-                          </span>
-                          {r.isWildcard && (
-                            <span className="ml-1.5 px-1.5 py-0.2 text-[10px] rounded bg-amber-500 text-white font-medium">
-                              外卡
-                            </span>
-                          )}
-                        </td>
-                        <td className="py-1.5 px-2 text-right whitespace-nowrap">
-                          <span className="text-slate-700">
-                            {r.price.toFixed(3)}
-                          </span>
-                          <span
-                            className={`ml-1.5 text-[11px] ${pctColor(r.changePct)}`}
-                          >
-                            {signedPct(r.changePct, 2)}
-                          </span>
-                        </td>
-                        <td className={`py-1.5 px-2 text-right ${pctColor(r.ann25)}`}>
-                          {signedPct(r.ann25, 1)}
-                        </td>
-                        <td className={`py-1.5 px-2 text-right ${pctColor(r.ann15)}`}>
-                          {signedPct(r.ann15, 1)}
-                        </td>
-                        <td className="py-1.5 px-2 text-right text-slate-600">
-                          {r.r2 !== null ? r.r2.toFixed(3) : '-'}
-                        </td>
-                        <td className="py-1.5 px-2 text-right text-slate-600">
-                          {r.effVol !== null ? `${r.effVol.toFixed(1)}%` : '-'}
-                        </td>
-                        <td className={`py-1.5 px-2 text-right font-bold ${theme.text}`}>
-                          {r.activeScore !== null ? r.activeScore.toFixed(3) : '-'}
-                        </td>
-                        <td className="py-1.5 px-2 text-right text-slate-600">
-                          {r.activeScore !== null
-                            ? `${r.activeAlloc.toFixed(0)}%`
-                            : '-'}
-                        </td>
-                        <td className="py-1.5 px-2 text-center font-sans whitespace-nowrap">
-                          <span
-                            className={`px-1.5 py-0.5 text-[10px] rounded font-medium ${statusBadgeClass(r.displayStatus)}`}
-                          >
-                            {r.displayStatus}
-                          </span>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          {/* 第二层：仅在均衡版 / 激进版（开启行业发现）时展示 */}
-          {usesProxy && (
-            <div className="pt-3 border-t border-slate-100">
-              <div className="flex items-center justify-between flex-wrap gap-2 mb-2">
-                <div>
-                  <h3 className="font-semibold text-slate-800 text-sm">
-                    第二层 · 动态行业子池（40日选强）
-                  </h3>
-                  <p className="text-[11px] text-slate-400">
-                    全市场 {meta.industryCount} 只纯行业 ETF · 120日相关性归属
-                  </p>
-                </div>
-                <div className="flex items-center bg-slate-100 rounded-md p-0.5 flex-wrap">
-                  {poolTabs.map((t) => {
-                    const list =
-                      t.key === 'wildcard'
-                        ? dynamicPools?.wildcard?.items || []
-                        : dynamicPools?.[t.key] || [];
-                    const okCnt = list.filter((it) => it.status === '合格').length;
-                    return (
-                      <button
-                        key={t.key}
-                        type="button"
-                        onClick={() => {
-                          setActivePool(t.key);
-                          setShowAllPool(false);
-                        }}
-                        className={`px-2 py-0.5 text-[11px] rounded transition-colors ${
-                          effectivePoolKey === t.key
-                            ? 'bg-white text-indigo-600 font-semibold shadow-xs'
-                            : 'text-slate-500 hover:text-slate-700'
-                        }`}
-                      >
-                        {t.label.replace('子池', '')}
-                        <span className="text-[10px] ml-0.5 opacity-70">
-                          ({okCnt})
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* 移动端紧凑双行列表 */}
-              <div className="sm:hidden divide-y divide-slate-100">
-                {visiblePoolItems.map((it, idx) => {
-                  const isWinner = idx === 0 && it.status === '合格';
-                  return (
-                    <div
-                      key={`mp-${it.code}`}
-                      className={`py-2 px-1.5 rounded ${isWinner ? 'bg-indigo-50/60' : ''}`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1 min-w-0">
-                          <span className="text-[10px] font-mono text-slate-400 w-3.5">
-                            {idx + 1}
-                          </span>
-                          <span className="text-xs font-semibold text-slate-800 truncate">
-                            {it.name}
-                          </span>
-                          <span className="text-[10px] font-mono text-slate-400">
-                            {it.code}
-                          </span>
-                          {isWinner && (
-                            <span className="px-1 text-[9px] rounded bg-indigo-600 text-white shrink-0">
-                              首选
-                            </span>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-1.5 shrink-0">
-                          <span className="text-xs font-bold font-mono text-indigo-700">
-                            {it.score40 !== null ? it.score40.toFixed(2) : '-'}
-                          </span>
-                          <span
-                            className={`px-1.5 py-0.2 text-[10px] rounded font-medium ${statusBadgeClass(it.status)}`}
-                          >
-                            {it.status}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="flex items-center justify-between text-[11px] font-mono text-slate-500 mt-1 pl-4">
-                        <span>
-                          ¥{it.price.toFixed(3)}{' '}
-                          <span className={pctColor(it.changePct)}>
-                            {signedPct(it.changePct, 2)}
-                          </span>
-                        </span>
-                        <span className="flex items-center gap-2">
-                          <span>
-                            40d{' '}
-                            <b className={`font-medium ${pctColor(it.ret40)}`}>
-                              {signedPct(it.ret40, 1)}
-                            </b>
-                          </span>
-                          <span>
-                            相关 {it.corr120 !== null ? it.corr120.toFixed(2) : '-'}
-                          </span>
-                          <span>{it.avgMoneyYi.toFixed(1)}亿</span>
-                        </span>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-
-              {/* 桌面端表格 */}
-              <div className="hidden sm:block overflow-x-auto">
-                <table className="w-full text-xs border-collapse">
-                  <thead>
-                    <tr className="border-b border-slate-200 text-slate-500">
-                      <th className="py-1.5 px-2 text-left font-medium w-8">#</th>
-                      <th className="py-1.5 px-2 text-left font-medium">行业 ETF</th>
-                      <th className="py-1.5 px-2 text-right font-medium">现价 / 今日</th>
-                      <th className="py-1.5 px-2 text-right font-medium">40日涨幅</th>
-                      <th className="py-1.5 px-2 text-right font-medium">15日年化</th>
-                      <th className="py-1.5 px-2 text-right font-medium">相关性</th>
-                      <th className="py-1.5 px-2 text-right font-medium">均额(亿)</th>
-                      <th className="py-1.5 px-2 text-right font-medium">40日得分</th>
-                      <th className="py-1.5 px-2 text-center font-medium">状态</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 font-mono">
-                    {visiblePoolItems.map((it, idx) => {
-                      const isWinner = idx === 0 && it.status === '合格';
-                      return (
-                        <tr
-                          key={it.code}
-                          className={
-                            isWinner
-                              ? 'bg-indigo-50/50'
-                              : 'hover:bg-slate-50/70'
-                          }
-                        >
-                          <td className="py-1.5 px-2 text-slate-400">{idx + 1}</td>
-                          <td className="py-1.5 px-2 font-sans whitespace-nowrap">
-                            <span className="font-semibold text-slate-800">
-                              {it.name}
-                            </span>
-                            <span className="text-[11px] text-slate-400 font-mono ml-1.5">
-                              {it.code}
-                            </span>
-                            {isWinner && (
-                              <span className="ml-1.5 px-1.5 py-0.2 text-[10px] rounded bg-indigo-600 text-white font-medium">
-                                首选
-                              </span>
-                            )}
-                            {it.isFallback && (
-                              <span className="ml-1.5 px-1.5 py-0.2 text-[10px] rounded bg-slate-200 text-slate-600">
-                                兜底
-                              </span>
-                            )}
-                          </td>
-                          <td className="py-1.5 px-2 text-right whitespace-nowrap">
-                            <span className="text-slate-700">
-                              {it.price.toFixed(3)}
-                            </span>
-                            <span
-                              className={`ml-1.5 text-[11px] ${pctColor(it.changePct)}`}
-                            >
-                              {signedPct(it.changePct, 2)}
-                            </span>
-                          </td>
-                          <td className={`py-1.5 px-2 text-right ${pctColor(it.ret40)}`}>
-                            {signedPct(it.ret40, 1)}
-                          </td>
-                          <td className={`py-1.5 px-2 text-right ${pctColor(it.ann15)}`}>
-                            {signedPct(it.ann15, 1)}
-                          </td>
-                          <td className="py-1.5 px-2 text-right text-slate-600">
-                            {it.corr120 !== null ? it.corr120.toFixed(2) : '-'}
-                          </td>
-                          <td className="py-1.5 px-2 text-right text-slate-600">
-                            {it.avgMoneyYi.toFixed(2)}
-                          </td>
-                          <td className="py-1.5 px-2 text-right font-bold text-indigo-700">
-                            {it.score40 !== null ? it.score40.toFixed(3) : '-'}
-                          </td>
-                          <td className="py-1.5 px-2 text-center font-sans whitespace-nowrap">
-                            <span
-                              className={`px-1.5 py-0.5 text-[10px] rounded font-medium ${statusBadgeClass(it.status)}`}
-                            >
-                              {it.status}
-                            </span>
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-
-              {poolItems.length > 6 && (
-                <div className="mt-2 text-center">
-                  <button
-                    type="button"
-                    onClick={() => setShowAllPool((s) => !s)}
-                    className="text-xs text-indigo-600 hover:text-indigo-700 inline-flex items-center gap-0.5"
-                  >
-                    {showAllPool ? (
-                      <>
-                        收起子池 <ChevronUp className="w-3.5 h-3.5" />
-                      </>
-                    ) : (
-                      <>
-                        查看全部 {poolItems.length} 只候选{' '}
-                        <ChevronDown className="w-3.5 h-3.5" />
-                      </>
-                    )}
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
 
           {/* 数据源底栏 */}
           <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
