@@ -20,6 +20,7 @@ import {
   Radar,
   Info,
   Zap,
+  Shield,
 } from 'lucide-react';
 import type {
   AiRotationResponse,
@@ -295,9 +296,13 @@ function CustomCurveTooltip({
 export default function AiRotationCard({
   data,
   selectedKey,
+  onSelectKey,
+  lastUpdate,
 }: {
   data: Data;
   selectedKey: AiRotationVersionKey;
+  onSelectKey: (key: AiRotationVersionKey) => void;
+  lastUpdate?: string;
 }) {
   const { meta, wildcard, versions, equityCurve, broadBoard, dynamicPools } = data;
 
@@ -452,12 +457,14 @@ export default function AiRotationCard({
 
   return (
     <div className="space-y-3">
-      {/* ==================== 1. 当前持仓 vs 今日预计推荐（紧凑双栏） ==================== */}
+      {/* ==================== 1. 版本切换 · 当前持仓与今日预计推荐（合并总览卡） ==================== */}
       <Card className="py-0 gap-0 bg-white border border-slate-200 shadow-sm overflow-hidden">
         <div className={`h-1 w-full ${theme.bar}`} />
-        <CardContent className="p-3 sm:p-4">
-          <div className="flex items-center justify-between gap-2 mb-2.5 flex-wrap">
-            <div className="flex items-center gap-1.5 flex-wrap">
+        <CardContent className="p-3 sm:p-4 space-y-2.5">
+          {/* 顶行：状态摘要 + 更新时间 + 操作标签 */}
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+              <Shield className="w-4 h-4 text-indigo-600 shrink-0" />
               <span className="font-bold text-slate-800 text-sm sm:text-base">
                 {version.name}
               </span>
@@ -467,13 +474,13 @@ export default function AiRotationCard({
                 {version.badge}
               </span>
               <span className="text-[11px] text-slate-400 hidden sm:inline">
-                {version.subtitle}
+                {meta.marketStatus}
               </span>
             </div>
             <div className="flex items-center gap-1.5">
               <span className="text-[10px] sm:text-[11px] text-slate-400">
                 {meta.quoteDate.slice(5)}
-                {meta.quoteTime ? ` ${meta.quoteTime.slice(0, 5)}` : ''}
+                {meta.quoteTime ? ` ${meta.quoteTime.slice(0, 5)}` : lastUpdate ? ` · ${lastUpdate}` : ''}
               </span>
               <span
                 className={`px-2 py-0.5 text-[11px] font-semibold rounded ${actStyle.pill}`}
@@ -483,6 +490,53 @@ export default function AiRotationCard({
             </div>
           </div>
 
+          {/* 三版本一键切换器 */}
+          <div className="grid grid-cols-3 gap-1.5 bg-slate-100 p-1 rounded-lg">
+            {versions.map((v) => {
+              const isAct = v.key === version.key;
+              const vTheme = VERSION_THEME[v.key];
+              return (
+                <button
+                  key={v.key}
+                  type="button"
+                  onClick={() => onSelectKey(v.key)}
+                  className={`relative rounded-md py-1.5 px-1.5 sm:px-2.5 text-center transition-all cursor-pointer ${
+                    isAct
+                      ? `${vTheme.badgeBg} shadow-xs`
+                      : 'bg-transparent text-slate-600 hover:bg-white/70'
+                  }`}
+                >
+                  <div className="flex items-center justify-center gap-1">
+                    <span className="text-xs sm:text-sm font-bold leading-tight">
+                      {v.name}
+                    </span>
+                    {v.action.changed && (
+                      <span
+                        className={`px-1 py-0.2 text-[9px] rounded font-semibold leading-tight ${
+                          isAct
+                            ? 'bg-white/20 text-white'
+                            : v.action.type === 'defend'
+                            ? 'bg-emerald-100 text-emerald-700'
+                            : 'bg-amber-100 text-amber-700'
+                        }`}
+                      >
+                        {v.action.type === 'defend' ? '防御' : '调仓'}
+                      </span>
+                    )}
+                  </div>
+                  <p
+                    className={`text-[10px] mt-0.5 leading-tight truncate ${
+                      isAct ? 'text-white/85' : 'text-slate-400'
+                    }`}
+                  >
+                    {v.badge}
+                  </p>
+                </button>
+              );
+            })}
+          </div>
+
+          {/* 当前持仓 vs 今日预计推荐（紧凑双栏） */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 items-stretch">
             {/* 左：确认持仓 */}
             <div className="bg-slate-50 border border-slate-200/70 rounded-lg p-2.5 sm:p-3 flex flex-col justify-between">
@@ -507,9 +561,6 @@ export default function AiRotationCard({
                   <p className="text-xs text-slate-400 py-1.5">空仓</p>
                 )}
               </div>
-              <p className="text-[11px] text-slate-400 mt-1.5 pt-1.5 border-t border-slate-200/60 hidden sm:block">
-                {version.tagline}
-              </p>
             </div>
 
             {/* 右：今日实时预计推荐 / 收盘确认状态 */}
@@ -577,6 +628,28 @@ export default function AiRotationCard({
                 </p>
               )}
             </div>
+          </div>
+
+          {/* 当前版本核心规则胶囊 + 一句话说明 */}
+          <div className="pt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
+              {version.params.enableBoardProxy ? '全市场行业40日选强' : '核心宽基直投'}
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-slate-100 font-mono text-slate-700">
+              R²≥{version.params.r2Floor.toFixed(2)}
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">
+              {version.params.volTarget ? `控波${(version.params.volTarget * 100).toFixed(0)}%` : '不控波满仓'}
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700">
+              {version.params.enableDualGrowthSplit ? '双创各半仓' : '集中Top1'}
+            </span>
+            <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-700 font-medium">
+              14:20执行
+            </span>
+            <span className="text-slate-400 hidden sm:inline ml-1">
+              {version.tagline}
+            </span>
           </div>
         </CardContent>
       </Card>
@@ -893,14 +966,12 @@ export default function AiRotationCard({
                 <b className="text-slate-600 font-medium">本版得分</b>：
                 <span className="font-mono text-slate-600">
                   {version.params.volTarget
-                    ? '(仓位 × 25d年化) / √(仓位 × 有效波动)'
+                    ? '√目标仓位 × 25d年化 / √有效波动'
                     : '25d年化 / √有效波动'}
                 </span>
-                （有效波动取近 10/20 日较大值
                 {version.params.volTarget
-                  ? `，超 ${(version.params.volTarget * 100).toFixed(0)}% 按比例缩仓`
-                  : '，满仓不缩仓'}
-                ，得分高者胜出）。
+                  ? `（目标仓位 = min(100%, ${(version.params.volTarget * 100).toFixed(0)}% ÷ 有效波动)；波动超 ${(version.params.volTarget * 100).toFixed(0)}% 需缩仓，得分同步乘以 √目标仓位 反映缩仓后的实际组合贡献，分高者胜出）。`
+                  : '（有效波动取近 10/20 日较大值，不限波动满仓进攻，分高者胜出）。'}
               </p>
             </div>
           </div>
