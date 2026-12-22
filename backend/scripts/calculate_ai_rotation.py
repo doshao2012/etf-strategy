@@ -48,7 +48,7 @@ KLINE_TAIL_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_tail_cache.json")
 BACKTEST_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_backtest_cache.json")
 TAIL_KEEP_DAYS = 160
 KLINE_START_YEAR = 2016
-BT_SCHEMA = 9
+BT_SCHEMA = 10
 
 
 def bj_now():
@@ -1530,7 +1530,7 @@ def run_historical_backtests(close_df, money_wan_df, feats, industry_codes, name
         recent_trades = []
         trade_dates = set()
 
-        for dt in sub_dates:
+        for step_i, dt in enumerate(sub_dates):
             idx = d2i[dt]
             dt_s = dt.strftime("%Y-%m-%d")
 
@@ -1543,6 +1543,7 @@ def run_historical_backtests(close_df, money_wan_df, feats, industry_codes, name
                     if not np.isnan(p0) and not np.isnan(p1) and p0 > 0:
                         dr += w * (p1 / p0 - 1.0)
                 nav *= (1.0 + dr)
+            nav_pre_trade = nav
 
             # 2. 当日按策略信号调仓（10% 漂移死区 + 双边万二费率，银华日利免佣；外卡激活时只加入不替换；深熊全员统一切20日）
             wc_code = monthly_wildcards[dt]
@@ -1583,6 +1584,14 @@ def run_historical_backtests(close_df, money_wan_df, feats, industry_codes, name
                 actual_w = {k: v / tot_w for k, v in actual_w.items()}
 
             if changed_today:
+                if recent_trades:
+                    prev_tr = recent_trades[-1]
+                    prev_nav0 = prev_tr.pop("_nav_start")
+                    prev_step0 = prev_tr.pop("_step_start")
+                    prev_tr["endDate"] = dt_s
+                    prev_tr["holdDays"] = int(step_i - prev_step0)
+                    prev_tr["returnPct"] = round((nav_pre_trade / prev_nav0 - 1.0) * 100.0, 2) if prev_nav0 > 0 else 0.0
+                    prev_tr["isOpen"] = False
                 nav *= (1.0 - cost)
                 trade_dates.add(dt)
                 for s in list(entry_dates.keys()):
@@ -1599,11 +1608,22 @@ def run_historical_backtests(close_df, money_wan_df, feats, industry_codes, name
                         f"{name_map.get(k, k)} {v*100:.0f}%"
                         for k, v in sorted(actual_w.items(), key=lambda kv: -kv[1])
                     ),
+                    "_nav_start": nav,
+                    "_step_start": step_i,
                 })
 
             weights = actual_w
             last_meta = meta_map
             nav_pts.append((dt, nav))
+
+        if recent_trades:
+            last_tr = recent_trades[-1]
+            last_nav0 = last_tr.pop("_nav_start")
+            last_step0 = last_tr.pop("_step_start")
+            last_tr["endDate"] = end_day_str
+            last_tr["holdDays"] = int((len(sub_dates) - 1) - last_step0)
+            last_tr["returnPct"] = round((nav / last_nav0 - 1.0) * 100.0, 2) if last_nav0 > 0 else 0.0
+            last_tr["isOpen"] = True
 
         nav_s = pd.Series([v for _, v in nav_pts], index=[d for d, _ in nav_pts])
         nav_series_map[vkey] = nav_s

@@ -1631,13 +1631,35 @@ export default function AiRotationCard({
                   {visibleTrades.map((t, i) => (
                     <div key={`m-${t.date}-${i}`} className="py-2 text-xs space-y-0.5">
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-[11px] text-slate-500">
-                          {t.date}
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <span className="font-mono text-[11px] text-slate-500 shrink-0">
+                            {t.date}
+                          </span>
+                          {t.isOpen ? (
+                            <span className="px-1 py-0.2 text-[9px] rounded bg-indigo-50 text-indigo-600 font-medium shrink-0">
+                              持有中{t.holdDays ? `·${t.holdDays}日` : ''}
+                            </span>
+                          ) : t.holdDays !== undefined ? (
+                            <span className="text-[10px] font-mono text-slate-400 shrink-0">
+                              持{t.holdDays}日
+                            </span>
+                          ) : null}
                         </span>
-                        <span className="text-[11px] font-medium text-slate-700 truncate">
-                          {t.target}
+                        <span
+                          className={`font-mono text-xs font-bold shrink-0 ${
+                            t.isOpen && t.holdDays === 0
+                              ? 'text-slate-400 font-normal'
+                              : pctColor(t.returnPct)
+                          }`}
+                        >
+                          {t.isOpen && t.holdDays === 0
+                            ? '今日新仓'
+                            : signedPct(t.returnPct, 2)}
                         </span>
                       </div>
+                      <p className="text-[11px] font-medium text-slate-700 truncate">
+                        {t.target}
+                      </p>
                       <div className="flex flex-wrap gap-x-2 gap-y-0.5 text-[11px]">
                         {t.sold.length > 0 && (
                           <span className="text-emerald-700">
@@ -1662,6 +1684,7 @@ export default function AiRotationCard({
                         <th className="py-1.5 px-2 font-medium">卖出 / 减仓</th>
                         <th className="py-1.5 px-2 font-medium">买入 / 加仓</th>
                         <th className="py-1.5 px-2 font-medium">调仓后组合</th>
+                        <th className="py-1.5 px-2 font-medium text-right whitespace-nowrap">本段收益</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100">
@@ -1679,11 +1702,43 @@ export default function AiRotationCard({
                           <td className="py-1.5 px-2 text-slate-600 font-medium">
                             {t.target}
                           </td>
+                          <td
+                            className="py-1.5 px-2 text-right font-mono whitespace-nowrap"
+                            title={
+                              t.endDate
+                                ? `${t.date} ~ ${t.endDate}（共 ${t.holdDays ?? 0} 个交易日）`
+                                : undefined
+                            }
+                          >
+                            <span
+                              className={
+                                t.isOpen && t.holdDays === 0
+                                  ? 'text-slate-400 font-sans text-[11px]'
+                                  : `font-bold ${pctColor(t.returnPct)}`
+                              }
+                            >
+                              {t.isOpen && t.holdDays === 0
+                                ? '今日新仓'
+                                : signedPct(t.returnPct, 2)}
+                            </span>
+                            {t.isOpen ? (
+                              <span className="ml-1.5 px-1 py-0.2 text-[10px] font-sans rounded bg-indigo-50 text-indigo-600 font-medium">
+                                持有中
+                              </span>
+                            ) : t.holdDays !== undefined ? (
+                              <span className="ml-1.5 text-[10px] text-slate-400">
+                                {t.holdDays}日
+                              </span>
+                            ) : null}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
+                <p className="mt-1.5 text-[11px] text-slate-400">
+                  本段收益指该次调仓后的组合持有至下次调仓（最新一笔截至最新收盘日）的区间收益率。
+                </p>
               </>
             )}
 

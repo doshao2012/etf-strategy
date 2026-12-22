@@ -663,6 +663,10 @@ export interface AiRotationYearly {
 
 export interface AiRotationTradeRecord {
   date: string;
+  endDate?: string;
+  holdDays?: number;
+  returnPct?: number | null;
+  isOpen?: boolean;
   sold: string[];
   bought: string[];
   target: string;
