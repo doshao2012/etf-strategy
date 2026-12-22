@@ -10,12 +10,12 @@ AI轮动策略（三版本：稳健版 / 均衡版 / 激进版 · 含第0层牛�
 - 三态牛熊主周期（全员统一尺子）：明确牛市与震荡/结构市第一层全员统一使用 25 日主趋势窗口；
   仅当沪深300(510300)与创业板(159915)同时跌破 MA60 & MA120 进入「全面深熊」时，第一层
   全部标的统一切换为 20 日灵敏窗口（严禁混用不同周期打分）。
-- 稳健版（宽基）：核心宽基 v3 定稿（25/20日趋势 + R²≥0.20 + 15日防阴跌 + zscore防暴跌
+- 稳健版（宽基）：核心宽基轮动（25/20日趋势 + R²≥0.10 + 15日防阴跌 + zscore防暴跌
   + 28%控波 + 双创半仓分仓 + 十年国债/银华日利双阶防御）
-- 均衡版（行业控波）：双层 v5.1 全市场自动发现纯行业（40日选强、不二次降仓、纯Top-1、
-  保留第一层 R²≥0.20 与 28% 波动率控波）
-- 激进版（满血行业）：双层 v5.1 全市场自动发现纯行业（40日选强、不二次降仓、纯Top-1、
-  放宽 R²≥0.10、关闭波动率上限全仓进攻）
+- 均衡版（行业控波）：双层 v5.1 全市场自动发现纯行业（40日选强 + 行业40日 R²≥0.15 过滤脉冲杂波、
+  不二次降仓、纯Top-1、第一层 R²≥0.10 与 28% 波动率控波）
+- 激进版（满血行业）：双层 v5.1 全市场自动发现纯行业（40日选强 + 行业40日 R²≥0.15 过滤脉冲杂波、
+  不二次降仓、纯Top-1、第一层 R²≥0.10、关闭波动率上限全仓进攻）
 
 数据口径：
   1. 全市场 ETF 清单：新浪实时场内 ETF 榜单（按成交额降序，日缓存 + 内置全行业种子池兜底）
@@ -48,7 +48,7 @@ KLINE_TAIL_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_tail_cache.json")
 BACKTEST_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_backtest_cache.json")
 TAIL_KEEP_DAYS = 160
 KLINE_START_YEAR = 2016
-BT_SCHEMA = 8
+BT_SCHEMA = 9
 
 
 def bj_now():
@@ -257,17 +257,18 @@ VERSIONS = [
         "name": "稳健版",
         "subtitle": "纯宽基底仓 · 控波分仓",
         "badge": "宽基",
-        "tagline": "纯6只核心宽基轮动，28%控波 + 双创半仓减震，追求极低回撤与低换手",
+        "tagline": "纯核心宽基轮动（R²≥0.10 + 28%控波 + 双创半仓减震），追求极低回撤与低换手",
         "enable_board_proxy": False,
         "proxy_lookback": 40,
+        "proxy_r2_floor": None,
         "re_cap_exec_vol": False,
         "enable_dual_growth_split": True,
-        "r2_floor": 0.20,
+        "r2_floor": 0.10,
         "vol_target": 0.28,
         "params_doc": [
             {"label": "第0层·牛市外卡", "value": "60日·月频·只加不替", "meaning": "沪深300站上MA60/MA120且非双创宽基60日≥6%并领先双创≥10%时，月初临时加入第一层同场竞争"},
             {"label": "执行标的", "value": "核心宽基", "meaning": "默认在创业板/科创50/科创100/黄金/纳指/十年国债内轮动（外卡激活时增至7只），不做行业映射"},
-            {"label": "主趋势周期与 R²", "value": "25/20日 · R²≥0.20", "meaning": "牛市与震荡市全员统一用 25 日；沪深300与创业板双破 MA60 & MA120 全面深熊时全员统一切 20 日，且要求平滑度 R²≥0.20"},
+            {"label": "主趋势周期与 R²", "value": "25/20日 · R²≥0.10", "meaning": "牛市与震荡市全员统一用 25 日；沪深300与创业板双破 MA60 & MA120 全面深熊时全员统一切 20 日，R²≥0.10 兼顾 V 型反转起爆与防杂波"},
             {"label": "目标波动上限", "value": "28%", "meaning": "超过 28% 年化波动自动缩仓，余钱流入十年国债/银华日利"},
             {"label": "双创分仓", "value": "开启", "meaning": "双创霸榜前二时各拿半仓独立控波，分散单一板块急跌冲击"},
             {"label": "防暴跌/防阴跌", "value": "zscore + 15日>0", "meaning": "近3日跌幅超 2.2×日波(3%~5%) 剔除，且要求 15 日斜率>0"},
@@ -278,17 +279,18 @@ VERSIONS = [
         "name": "均衡版",
         "subtitle": "全市场行业 · 控波精选",
         "badge": "行业控波",
-        "tagline": "宽基雷达控波（R²≥0.20 / 28%控波）+ 双创命中时 40 日全市场自动切最强纯行业龙头",
+        "tagline": "宽基雷达控波（R²≥0.10 / 28%控波）+ 双创命中时 40 日全市场（行业 R²≥0.15）自动切最强纯行业龙头",
         "enable_board_proxy": True,
         "proxy_lookback": 40,
+        "proxy_r2_floor": 0.15,
         "re_cap_exec_vol": False,
         "enable_dual_growth_split": False,
-        "r2_floor": 0.20,
+        "r2_floor": 0.10,
         "vol_target": 0.28,
         "params_doc": [
             {"label": "第0层·牛市外卡", "value": "60日·月频·只加不替", "meaning": "沪深300站上MA60/MA120且非双创宽基60日≥6%并领先双创≥10%时，月初临时加入第一层并开放对应行业子池"},
-            {"label": "执行标的", "value": "全市场行业 (40日)", "meaning": "双创或外卡触发时按 120 日相关性≥0.55 自动发现该板块纯行业，40 日动量选 Top-1"},
-            {"label": "主趋势周期与 R²", "value": "25/20日 · R²≥0.20", "meaning": "牛市与震荡市全员统一用 25 日；沪深300与创业板双破 MA60 & MA120 全面深熊时全员统一切 20 日，保留 R²≥0.20 过滤震荡杂波"},
+            {"label": "执行标的", "value": "全市场行业 (40日·R²≥0.15)", "meaning": "双创或外卡触发时按 120 日相关性≥0.55 自动发现该板块纯行业，经 40 日 R²≥0.15 剔除横盘脉冲杂波后选 Top-1"},
+            {"label": "主趋势周期与 R²", "value": "25/20日 · R²≥0.10", "meaning": "牛市与震荡市全员统一用 25 日；沪深300与创业板双破 MA60 & MA120 全面深熊时全员统一切 20 日，R²≥0.10 兼顾反转起爆与防杂波"},
             {"label": "目标波动上限", "value": "28% (不二次降仓)", "meaning": "第一层宽基按 28% 控波，换入行业后沿用宽基仓位吃行业弹性"},
             {"label": "持仓集中度", "value": "纯 Top-1", "meaning": "关闭双创分仓，集中火力押注当下最强单一主线"},
             {"label": "防御水库", "value": "十年国债 / 银华日利", "meaning": "控波余钱及空仓期自动切入站上 MA20 的国债或货基"},
@@ -299,20 +301,21 @@ VERSIONS = [
         "name": "激进版",
         "subtitle": "全市场行业 · 满血进攻",
         "badge": "满血行业",
-        "tagline": "放宽 R²≥0.10 更早捕捉 V 型启动，关闭波动率上限 100% 满仓单押全市场最强行业龙头",
+        "tagline": "第一层 R²≥0.10 满仓不控波 + 第二层 40 日行业 R²≥0.15 剔除脉冲杂波，单押全市场最强主线龙头",
         "enable_board_proxy": True,
         "proxy_lookback": 40,
+        "proxy_r2_floor": 0.15,
         "re_cap_exec_vol": False,
         "enable_dual_growth_split": False,
         "r2_floor": 0.10,
         "vol_target": None,
         "params_doc": [
             {"label": "第0层·牛市外卡", "value": "60日·月频·只加不替", "meaning": "沪深300站上MA60/MA120且非双创宽基60日≥6%并领先双创≥10%时，月初临时加入第一层并开放对应行业子池"},
-            {"label": "执行标的", "value": "全市场行业 (40日)", "meaning": "双创或外卡触发时自动从全市场发现该板块纯行业，40 日风险调整动量选 Top-1"},
-            {"label": "主趋势周期与 R²", "value": "25/20日 · R²≥0.10", "meaning": "牛市与震荡市全员统一用 25 日；沪深300与创业板双破 MA60 & MA120 全面深熊时全员统一切 20 日，放宽 R²≥0.10 更早捕捉反转"},
+            {"label": "执行标的", "value": "全市场行业 (40日·R²≥0.15)", "meaning": "双创或外卡触发时自动从全市场发现该板块纯行业，经 40 日 R²≥0.15 过滤脉冲假龙头后按风险调整动量选 Top-1"},
+            {"label": "主趋势周期与 R²", "value": "25/20日 · R²≥0.10", "meaning": "牛市与震荡市全员统一用 25 日；沪深300与创业板双破 MA60 & MA120 全面深熊时全员统一切 20 日，R²≥0.10 更早捕捉反转"},
             {"label": "目标波动上限", "value": "不限 (满仓)", "meaning": "关闭 28% 控波上限，只要信号合格直接 100% 满仓吃满主升浪"},
             {"label": "持仓集中度", "value": "纯 Top-1", "meaning": "关闭双创分仓，单押排名第一的强势主线行业"},
-            {"label": "短线防雷", "value": "zscore + 15日>0", "meaning": "仍保留宽基 15 日防阴跌、单日防暴跌及行业近 3 日 <-5% 熔断"},
+            {"label": "短线防雷", "value": "zscore + 15日>0", "meaning": "保留宽基 15 日防阴跌、单日防暴跌、行业近 3 日 <-5% 熔断与行业 40 日 R²≥0.15 杂波底线"},
         ],
     },
 ]
@@ -331,6 +334,7 @@ LOSS_ZSCORE_FLOOR = 0.030
 LOSS_ZSCORE_CAP = 0.050
 REBAL_TOL = 0.10
 PROXY_LOSS_1D = 0.95
+PROXY_R2_FLOOR = 0.15
 AUTO_CORR_WINDOW = 120
 AUTO_CORR_MIN_PERIODS = 60
 AUTO_CORR_FLOOR = 0.55
@@ -749,6 +753,10 @@ def precompute_features(close_df, money_wan_df):
         r2_out[out_idx] = r2_vals
         return ann_out, r2_out
 
+    x40 = np.arange(41, dtype=float)
+    x40_d = x40 - float(np.mean(x40))
+    sxx40 = float(np.sum(x40_d * x40_d))
+
     for code in close_df.columns:
         arr = close_df[code].values.astype(float)
         m_arr = money_wan_df[code].values.astype(float) if code in money_wan_df.columns else np.full(n_days, np.nan)
@@ -773,6 +781,21 @@ def precompute_features(close_df, money_wan_df):
         ann25, r2_25 = rolling_wreg(arr, LOOKBACK_DAYS) if is_radar else (None, None)
         ann20, r2_20 = rolling_wreg(arr, BEAR_LOOKBACK_DAYS) if is_radar else (None, None)
 
+        r2_40 = np.full(n_days, np.nan)
+        if n_days > 40:
+            wins40 = np.lib.stride_tricks.sliding_window_view(log_p, 41)
+            ok40 = ~np.isnan(wins40).any(axis=1)
+            if ok40.any():
+                W40 = wins40[ok40]
+                W40_0 = W40 - W40.mean(axis=1, keepdims=True)
+                sl40 = (W40_0 @ x40_d) / sxx40
+                yhat40 = sl40[:, None] * x40_d[None, :]
+                ss_res40 = np.sum((W40_0 - yhat40) ** 2, axis=1)
+                ss_tot40 = np.sum(W40_0 ** 2, axis=1)
+                r2_40[np.nonzero(ok40)[0] + 40] = np.where(
+                    ss_tot40 > 1e-12, np.maximum(0.0, 1.0 - ss_res40 / ss_tot40), 0.0
+                )
+
         feats[code] = {
             "arr": arr,
             "vol20": vol20,
@@ -787,6 +810,7 @@ def precompute_features(close_df, money_wan_df):
             "r2_25": r2_25,
             "ann20": ann20,
             "r2_20": r2_20,
+            "r2_40": r2_40,
         }
     return feats
 
@@ -821,6 +845,21 @@ def precompute_live_features(close_df, money_wan_df):
         ss_tot = float(np.sum(w * (win - y_bar_w) ** 2))
         r2 = max(0.0, 1.0 - ss_res / ss_tot) if ss_tot > 1e-12 else 0.0
         return float(ann), float(r2)
+
+    def _r2_unweighted_last(log_p, lb=40):
+        if n_days <= lb:
+            return np.nan
+        win = log_p[last - lb: last + 1]
+        if np.isnan(win).any():
+            return np.nan
+        x = np.arange(lb + 1, dtype=float)
+        xd = x - float(np.mean(x))
+        sxx = float(np.sum(xd * xd))
+        y0 = win - float(np.mean(win))
+        sl = float(np.sum(xd * y0) / sxx)
+        ss_res = float(np.sum((y0 - sl * xd) ** 2))
+        ss_tot = float(np.sum(y0 ** 2))
+        return float(max(0.0, 1.0 - ss_res / ss_tot)) if ss_tot > 1e-12 else 0.0
 
     def _slot(val):
         a = np.full(n_days, np.nan)
@@ -871,6 +910,7 @@ def precompute_live_features(close_df, money_wan_df):
         m5_v = float(np.mean(m5_ok)) if len(m5_ok) >= 1 else np.nan
 
         a15, _ = _wreg_last(log_p, SHORT_LOOKBACK)
+        r2_40_v = _r2_unweighted_last(log_p, 40)
         if code in CORE_CODES or code in WILDCARD_CODES:
             a25, r25 = _wreg_last(log_p, LOOKBACK_DAYS)
             a20, r20 = _wreg_last(log_p, BEAR_LOOKBACK_DAYS)
@@ -894,6 +934,7 @@ def precompute_live_features(close_df, money_wan_df):
             "r2_25": r2_arr,
             "ann20": ann20_arr,
             "r2_20": r2_20_arr,
+            "r2_40": _slot(r2_40_v),
         }
     return feats
 
@@ -1317,6 +1358,7 @@ def evaluate_day_signal(feats, idx, ver_cfg, pool_map=None, active_codes=None, l
         chosen = s_code
         p_info = None
         if use_proxy and pool_map and s_code in pool_map:
+            proxy_r2_floor = ver_cfg.get("proxy_r2_floor") or 0.0
             ranked = []
             for te in pool_map[s_code]:
                 ft = feats.get(te)
@@ -1329,6 +1371,10 @@ def evaluate_day_signal(feats, idx, ver_cfg, pool_map=None, active_codes=None, l
                     m5 = ft["m5_wan"][idx]
                     if np.isnan(m5) or m5 < PROXY_MIN_DAILY_MONEY_WAN:
                         continue
+                    if proxy_r2_floor > 0.0:
+                        r2_40_v = ft["r2_40"][idx]
+                        if np.isnan(r2_40_v) or r2_40_v < proxy_r2_floor:
+                            continue
                 a15 = ft["ann15"][idx]
                 md3 = ft["min_d3"][idx]
                 v40 = ft["vol40"][idx]
@@ -1712,18 +1758,14 @@ def build_broad_board(feats, idx, rt_map, name_map, active_wildcard=None, lookba
             status = "15日转弱"
         elif r2 < 0.10:
             status = "杂波过滤"
-        elif r2 < 0.20:
-            status = "仅激进合格"
 
-        # 分别算稳健/均衡版得分 (r2>=0.20, vol_target=0.28) 与激进版得分 (r2>=0.10, vol_target=None)
+        # 分别算稳健/均衡版得分 (r2>=0.10, vol_target=0.28) 与激进版得分 (r2>=0.10, vol_target=None)
         sc_std = None
         alloc_std = 0.0
+        sc_agg = None
         if status == "正常":
             alloc_std = 1.0 if code == BOND_CODE else min(1.0, 0.28 / eff_v)
             sc_std = (alloc_std * ann25) / ((alloc_std * eff_v) ** VOL_POWER)
-
-        sc_agg = None
-        if status in ("正常", "仅激进合格"):
             sc_agg = ann25 / (eff_v ** VOL_POWER)
 
         rt = rt_map.get(code) or {}
@@ -1768,6 +1810,7 @@ def build_dynamic_pool_view(feats, idx, pool_map, corr_lookup, avg_m_map, rt_map
                 continue
             ret40 = (p / float(arr[idx - 40]) - 1.0) if idx >= 40 and not np.isnan(arr[idx - 40]) and arr[idx - 40] > 0 else np.nan
             v40 = ft["vol40"][idx]
+            r2_40 = ft["r2_40"][idx]
             a15 = ft["ann15"][idx]
             md3 = ft["min_d3"][idx]
             m5 = ft["m5_wan"][idx]
@@ -1780,6 +1823,8 @@ def build_dynamic_pool_view(feats, idx, pool_map, corr_lookup, avg_m_map, rt_map
                 status = "暴跌熔断"
             elif np.isnan(a15) or a15 < 0.0:
                 status = "15日转弱"
+            elif te != b_code and PROXY_R2_FLOOR > 0.0 and (np.isnan(r2_40) or r2_40 < PROXY_R2_FLOOR):
+                status = "杂波过滤"
             elif np.isnan(sc40) or sc40 <= 0.0:
                 status = "40日走弱"
 
@@ -1795,6 +1840,7 @@ def build_dynamic_pool_view(feats, idx, pool_map, corr_lookup, avg_m_map, rt_map
                 "price": _safe_round(p, 3, default=0.0),
                 "changePct": _safe_round(chg, 2),
                 "ret40": _safe_round(float(ret40) * 100.0, 2) if not np.isnan(ret40) else None,
+                "r2_40": _safe_round(float(r2_40), 3) if not np.isnan(r2_40) else None,
                 "ann15": _safe_round(float(a15) * 100.0, 1) if not np.isnan(a15) else None,
                 "score40": _safe_round(float(sc40), 3) if not np.isnan(sc40) else None,
                 "corr120": corr_lookup.get((b_code, te), 1.0 if te == b_code else None),
@@ -2138,6 +2184,7 @@ def main():
             "params": {
                 "enableBoardProxy": ver["enable_board_proxy"],
                 "proxyLookback": ver["proxy_lookback"],
+                "proxyR2Floor": ver.get("proxy_r2_floor"),
                 "reCapExecVol": ver["re_cap_exec_vol"],
                 "enableDualGrowthSplit": ver["enable_dual_growth_split"],
                 "r2Floor": ver["r2_floor"],
@@ -2199,7 +2246,7 @@ def main():
                 "industryCount": len(industry_codes),
                 "backtestStart": (bt_data or {}).get("startDate", BACKTEST_START_DATE),
                 "backtestAsOf": prev_confirmed_date,
-                "backtestNote": "历史回测截至最新已收盘交易日（公网免费接口无多年 14:20 分钟线，按前复权日收盘价近似 14:20 执行，双边万二费率）；已集成第0层牛市非双创宽基外卡（极简克制版·月初评估·只加入不替换）及三态牛熊周期切换（沪深300与创业板双破MA60&MA120全面深熊时第一层全员统一切20日，其余时段全员统一25日）；交易日盘中自动按此刻实时价试算，建议每日 14:20 刷新执行。",
+                "backtestNote": "历史回测截至最新已收盘交易日（公网免费接口无多年 14:20 分钟线，按前复权日收盘价近似 14:20 执行，双边万二费率）；已集成第0层牛市非双创宽基外卡（极简克制版·月初评估·只加入不替换）、三态牛熊周期切换（沪深300与创业板双破MA60&MA120全面深熊时第一层全员统一切20日，其余时段全员统一25日）以及第一层 R²≥0.10 / 第二层行业 40日 R²≥0.15 杂波底线；交易日盘中自动按此刻实时价试算，建议每日 14:20 刷新执行。",
                 "costMs": cost_ms,
             },
             "regime": regime_info,

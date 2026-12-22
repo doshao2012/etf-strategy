@@ -678,6 +678,7 @@ export interface AiRotationVersion {
   params: {
     enableBoardProxy: boolean;
     proxyLookback: number;
+    proxyR2Floor?: number | null;
     reCapExecVol: boolean;
     enableDualGrowthSplit: boolean;
     r2Floor: number;
@@ -749,6 +750,7 @@ export interface AiRotationPoolItem {
   price: number;
   changePct: number | null;
   ret40: number | null;
+  r2_40?: number | null;
   ann15: number | null;
   score40: number | null;
   corr120: number | null;
