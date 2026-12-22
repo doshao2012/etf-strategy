@@ -706,8 +706,10 @@ export interface AiRotationBroadRow {
   code: string;
   name: string;
   isWildcard?: boolean;
+  lookbackDays?: number;
   price: number;
   changePct: number | null;
+  /** 当前生效主周期年化斜率（常态25日，全面深熊切换20日） */
   ann25: number | null;
   ann15: number | null;
   r2: number | null;
@@ -717,6 +719,27 @@ export interface AiRotationBroadRow {
   scoreStd: number | null;
   scoreAgg: number | null;
   status: string;
+}
+
+export interface AiRotationRegime {
+  state: 'bull' | 'sideways' | 'bear';
+  label: string;
+  isDeepBear: boolean;
+  isBull: boolean;
+  activeLookback: number;
+  normalLookback: number;
+  bearLookback: number;
+  maShort: number;
+  maLong: number;
+  hs300Price: number | null;
+  hs300Ma60: number | null;
+  hs300Ma120: number | null;
+  hs300BelowBoth: boolean;
+  cyPrice: number | null;
+  cyMa60: number | null;
+  cyMa120: number | null;
+  cyBelowBoth: boolean;
+  reason: string;
 }
 
 export interface AiRotationPoolItem {
@@ -799,6 +822,7 @@ export interface AiRotationResponse {
       backtestNote: string;
       costMs: number;
     };
+    regime?: AiRotationRegime;
     wildcard?: AiRotationWildcardState;
     versions: AiRotationVersion[];
     equityCurve: AiRotationCurvePoint[];

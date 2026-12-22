@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-AI轮动策略（三版本：稳健版 / 均衡版 / 激进版 · 含第0层牛市非双创宽基外卡）
+AI轮动策略（三版本：稳健版 / 均衡版 / 激进版 · 含第0层牛市外卡与三态深熊切20日）
 ================================================================================
 - 第0层（牛市外卡 · 极简克制版 · 只加入不替换）：默认纯双创核心池；每月首个交易日判定，
-  仅当沪深300站上 MA60 & MA120（整体牛市），且全市场 5 大非双创宽基（上证50/沪深300/
+  仅当沪深300站上 MA60 & MA120（明确牛市），且全市场 5 大非双创宽基（上证50/沪深300/
   中证500/中证1000/中证2000）中最强者近 60 日涨幅 ≥ 6% 且领先最强双创 ≥ 10% 时，将该
   领头宽基临时加入第一层与双创同场竞争（保留双创，同时激活其动态行业子池）。
-- 稳健版（宽基）：核心宽基 v3 定稿（25日趋势 + R²≥0.20 + 15日防阴跌 + zscore防暴跌
+- 三态牛熊主周期（全员统一尺子）：明确牛市与震荡/结构市第一层全员统一使用 25 日主趋势窗口；
+  仅当沪深300(510300)与创业板(159915)同时跌破 MA60 & MA120 进入「全面深熊」时，第一层
+  全部标的统一切换为 20 日灵敏窗口（严禁混用不同周期打分）。
+- 稳健版（宽基）：核心宽基 v3 定稿（25/20日趋势 + R²≥0.20 + 15日防阴跌 + zscore防暴跌
   + 28%控波 + 双创半仓分仓 + 十年国债/银华日利双阶防御）
 - 均衡版（行业控波）：双层 v5.1 全市场自动发现纯行业（40日选强、不二次降仓、纯Top-1、
   保留第一层 R²≥0.20 与 28% 波动率控波）
@@ -45,7 +48,7 @@ KLINE_TAIL_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_tail_cache.json")
 BACKTEST_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_backtest_cache.json")
 TAIL_KEEP_DAYS = 160
 KLINE_START_YEAR = 2016
-BT_SCHEMA = 7
+BT_SCHEMA = 8
 
 
 def bj_now():
@@ -142,6 +145,7 @@ CORE_CODES = [x["code"] for x in CORE_POOL]
 BOND_CODE = "511260"
 CASH_CODE = "511880"
 HS300_CODE = "510300"
+CY_CODE = "159915"
 A_GROWTH_SET = {"159915", "588000", "588220"}
 
 EXTRA_ANCHORS = [
@@ -263,7 +267,7 @@ VERSIONS = [
         "params_doc": [
             {"label": "第0层·牛市外卡", "value": "60日·月频·只加不替", "meaning": "沪深300站上MA60/MA120且非双创宽基60日≥6%并领先双创≥10%时，月初临时加入第一层同场竞争"},
             {"label": "执行标的", "value": "核心宽基", "meaning": "默认在创业板/科创50/科创100/黄金/纳指/十年国债内轮动（外卡激活时增至7只），不做行业映射"},
-            {"label": "趋势底线 R²", "value": "≥ 0.20", "meaning": "过滤无序震荡杂波，要求 25 日对数趋势平滑度达标"},
+            {"label": "主趋势周期与 R²", "value": "25/20日 · R²≥0.20", "meaning": "牛市与震荡市全员统一用 25 日；沪深300与创业板双破 MA60 & MA120 全面深熊时全员统一切 20 日，且要求平滑度 R²≥0.20"},
             {"label": "目标波动上限", "value": "28%", "meaning": "超过 28% 年化波动自动缩仓，余钱流入十年国债/银华日利"},
             {"label": "双创分仓", "value": "开启", "meaning": "双创霸榜前二时各拿半仓独立控波，分散单一板块急跌冲击"},
             {"label": "防暴跌/防阴跌", "value": "zscore + 15日>0", "meaning": "近3日跌幅超 2.2×日波(3%~5%) 剔除，且要求 15 日斜率>0"},
@@ -284,7 +288,7 @@ VERSIONS = [
         "params_doc": [
             {"label": "第0层·牛市外卡", "value": "60日·月频·只加不替", "meaning": "沪深300站上MA60/MA120且非双创宽基60日≥6%并领先双创≥10%时，月初临时加入第一层并开放对应行业子池"},
             {"label": "执行标的", "value": "全市场行业 (40日)", "meaning": "双创或外卡触发时按 120 日相关性≥0.55 自动发现该板块纯行业，40 日动量选 Top-1"},
-            {"label": "趋势底线 R²", "value": "≥ 0.20", "meaning": "保留严格趋势平滑度门槛，过滤宽基震荡期假信号"},
+            {"label": "主趋势周期与 R²", "value": "25/20日 · R²≥0.20", "meaning": "牛市与震荡市全员统一用 25 日；沪深300与创业板双破 MA60 & MA120 全面深熊时全员统一切 20 日，保留 R²≥0.20 过滤震荡杂波"},
             {"label": "目标波动上限", "value": "28% (不二次降仓)", "meaning": "第一层宽基按 28% 控波，换入行业后沿用宽基仓位吃行业弹性"},
             {"label": "持仓集中度", "value": "纯 Top-1", "meaning": "关闭双创分仓，集中火力押注当下最强单一主线"},
             {"label": "防御水库", "value": "十年国债 / 银华日利", "meaning": "控波余钱及空仓期自动切入站上 MA20 的国债或货基"},
@@ -305,7 +309,7 @@ VERSIONS = [
         "params_doc": [
             {"label": "第0层·牛市外卡", "value": "60日·月频·只加不替", "meaning": "沪深300站上MA60/MA120且非双创宽基60日≥6%并领先双创≥10%时，月初临时加入第一层并开放对应行业子池"},
             {"label": "执行标的", "value": "全市场行业 (40日)", "meaning": "双创或外卡触发时自动从全市场发现该板块纯行业，40 日风险调整动量选 Top-1"},
-            {"label": "趋势底线 R²", "value": "≥ 0.10", "meaning": "大幅放宽拟合度要求，更早切入产业反转与 V 型主升启动"},
+            {"label": "主趋势周期与 R²", "value": "25/20日 · R²≥0.10", "meaning": "牛市与震荡市全员统一用 25 日；沪深300与创业板双破 MA60 & MA120 全面深熊时全员统一切 20 日，放宽 R²≥0.10 更早捕捉反转"},
             {"label": "目标波动上限", "value": "不限 (满仓)", "meaning": "关闭 28% 控波上限，只要信号合格直接 100% 满仓吃满主升浪"},
             {"label": "持仓集中度", "value": "纯 Top-1", "meaning": "关闭双创分仓，单押排名第一的强势主线行业"},
             {"label": "短线防雷", "value": "zscore + 15日>0", "meaning": "仍保留宽基 15 日防阴跌、单日防暴跌及行业近 3 日 <-5% 熔断"},
@@ -315,6 +319,9 @@ VERSIONS = [
 
 # 共享算法常数
 LOOKBACK_DAYS = 25
+BEAR_LOOKBACK_DAYS = 20
+BEAR_MA_SHORT = 60
+BEAR_MA_LONG = 120
 SHORT_LOOKBACK = 15
 VOL_POWER = 0.50
 MIN_SCORE_THRESHOLD = 0.0
@@ -764,6 +771,7 @@ def precompute_features(close_df, money_wan_df):
         ann15, _ = rolling_wreg(arr, SHORT_LOOKBACK)
         is_radar = (code in CORE_CODES) or (code in WILDCARD_CODES)
         ann25, r2_25 = rolling_wreg(arr, LOOKBACK_DAYS) if is_radar else (None, None)
+        ann20, r2_20 = rolling_wreg(arr, BEAR_LOOKBACK_DAYS) if is_radar else (None, None)
 
         feats[code] = {
             "arr": arr,
@@ -777,6 +785,8 @@ def precompute_features(close_df, money_wan_df):
             "ann15": ann15,
             "ann25": ann25,
             "r2_25": r2_25,
+            "ann20": ann20,
+            "r2_20": r2_20,
         }
     return feats
 
@@ -863,9 +873,12 @@ def precompute_live_features(close_df, money_wan_df):
         a15, _ = _wreg_last(log_p, SHORT_LOOKBACK)
         if code in CORE_CODES or code in WILDCARD_CODES:
             a25, r25 = _wreg_last(log_p, LOOKBACK_DAYS)
+            a20, r20 = _wreg_last(log_p, BEAR_LOOKBACK_DAYS)
             ann25_arr, r2_arr = _slot(a25), _slot(r25)
+            ann20_arr, r2_20_arr = _slot(a20), _slot(r20)
         else:
             ann25_arr, r2_arr = None, None
+            ann20_arr, r2_20_arr = None, None
 
         feats[code] = {
             "arr": arr,
@@ -879,6 +892,8 @@ def precompute_live_features(close_df, money_wan_df):
             "ann15": _slot(a15),
             "ann25": ann25_arr,
             "r2_25": r2_arr,
+            "ann20": ann20_arr,
+            "r2_20": r2_20_arr,
         }
     return feats
 
@@ -1168,6 +1183,71 @@ def evaluate_wildcard_at(feats, idx, name_map):
     }
 
 
+def evaluate_regime_at(feats, idx):
+    """
+    三态牛熊主周期判定（严格无未来函数，第一层全员共用同一把尺子）：
+      - 明确牛市 (bull): 沪深300 > MA60 且 > MA120 -> 第一层全员统一 25 日（第0层牛市外卡就绪）
+      - 全面深熊 (bear): 沪深300 与 创业板 同时 < MA60 且 < MA120 -> 第一层全员统一切 20 日
+      - 震荡/结构市 (sideways): 其余情形 -> 第一层全员统一 25 日
+    """
+    def _ma_check(code):
+        f = feats.get(code)
+        if f is None or idx < BEAR_MA_LONG - 1:
+            return None, None, None
+        arr = f["arr"]
+        p_raw = float(arr[idx])
+        w60 = arr[idx - BEAR_MA_SHORT + 1: idx + 1]
+        w120 = arr[idx - BEAR_MA_LONG + 1: idx + 1]
+        if math.isfinite(p_raw) and p_raw > 0 and not np.isnan(w60).any() and not np.isnan(w120).any():
+            return p_raw, float(np.mean(w60)), float(np.mean(w120))
+        return None, None, None
+
+    p_hs, hs_m60, hs_m120 = _ma_check(HS300_CODE)
+    p_cy, cy_m60, cy_m120 = _ma_check(CY_CODE)
+
+    hs_above = (p_hs is not None) and (p_hs > hs_m60) and (p_hs > hs_m120)
+    hs_below = (p_hs is not None) and (p_hs < hs_m60) and (p_hs < hs_m120)
+    cy_below = (p_cy is not None) and (p_cy < cy_m60) and (p_cy < cy_m120)
+
+    is_deep_bear = hs_below and cy_below
+    if is_deep_bear:
+        state = "bear"
+        label = "全面深熊"
+        active_lb = BEAR_LOOKBACK_DAYS
+        reason = "沪深300与创业板双破 MA60 & MA120，第一层全员统一切 20 日灵敏周期"
+    elif hs_above:
+        state = "bull"
+        label = "明确牛市"
+        active_lb = LOOKBACK_DAYS
+        reason = "沪深300站上 MA60 & MA120，第一层全员统一 25 日周期"
+    else:
+        state = "sideways"
+        label = "震荡 / 结构市"
+        active_lb = LOOKBACK_DAYS
+        reason = "市场处于震荡或结构分化，第一层全员统一保持 25 日周期"
+
+    return {
+        "state": state,
+        "label": label,
+        "isDeepBear": is_deep_bear,
+        "isBull": hs_above,
+        "activeLookback": active_lb,
+        "normalLookback": LOOKBACK_DAYS,
+        "bearLookback": BEAR_LOOKBACK_DAYS,
+        "maShort": BEAR_MA_SHORT,
+        "maLong": BEAR_MA_LONG,
+        "hs300Price": _safe_round(p_hs, 3),
+        "hs300Ma60": _safe_round(hs_m60, 3),
+        "hs300Ma120": _safe_round(hs_m120, 3),
+        "hs300BelowBoth": hs_below,
+        "cyPrice": _safe_round(p_cy, 3),
+        "cyMa60": _safe_round(cy_m60, 3),
+        "cyMa120": _safe_round(cy_m120, 3),
+        "cyBelowBoth": cy_below,
+        "reason": reason,
+    }
+
+
 def pick_defensive_at(feats, idx):
     f = feats.get(BOND_CODE)
     if f is not None:
@@ -1178,7 +1258,7 @@ def pick_defensive_at(feats, idx):
     return CASH_CODE
 
 
-def evaluate_day_signal(feats, idx, ver_cfg, pool_map=None, active_codes=None):
+def evaluate_day_signal(feats, idx, ver_cfg, pool_map=None, active_codes=None, lookback_days=None):
     """计算单个交易日（含历史日或实时日）在给定版本参数下的目标权重与明细。"""
     r2_floor = ver_cfg["r2_floor"]
     vol_target = ver_cfg["vol_target"]
@@ -1186,14 +1266,17 @@ def evaluate_day_signal(feats, idx, ver_cfg, pool_map=None, active_codes=None):
     use_proxy = ver_cfg["enable_board_proxy"]
     proxy_lb = ver_cfg["proxy_lookback"]
 
+    lb = BEAR_LOOKBACK_DAYS if lookback_days == BEAR_LOOKBACK_DAYS else LOOKBACK_DAYS
+    ann_key, r2_key = ("ann20", "r2_20") if lb == BEAR_LOOKBACK_DAYS else ("ann25", "r2_25")
+
     eval_codes = active_codes if active_codes is not None else CORE_CODES
     cands = []
     for code in eval_codes:
         f = feats.get(code)
-        if f is None or f["ann25"] is None or f["r2_25"] is None:
+        if f is None or f.get(ann_key) is None or f.get(r2_key) is None:
             continue
-        ann = f["ann25"][idx]
-        r2 = f["r2_25"][idx]
+        ann = f[ann_key][idx]
+        r2 = f[r2_key][idx]
         v20 = f["vol20"][idx]
         v10 = f["vol10"][idx]
         md3 = f["min_d3"][idx]
@@ -1333,7 +1416,7 @@ def _calc_range_stats(nav_s, bench_s, trade_dates_set):
 
 
 def run_historical_backtests(close_df, money_wan_df, feats, industry_codes, name_map, end_day_str):
-    """运行三版本 2020-01-02 ~ end_day_str 的完整历史回测并按天缓存。"""
+    """运行三版本 BACKTEST_START_DATE ~ end_day_str 的完整历史回测并按天缓存。"""
     cached = _read_json(BACKTEST_CACHE_FILE)
     if (
         cached.get("schema") == BT_SCHEMA
@@ -1371,6 +1454,22 @@ def run_historical_backtests(close_df, money_wan_df, feats, industry_codes, name
         monthly_pools[dt] = cur_pool
         monthly_wildcards[dt] = cur_wc_code
 
+    # 预计算每日三态深熊主周期（严格因果：300与创业板同时 < MA60 且 < MA120 时全员统一切 20 日）
+    daily_active_lb = {}
+    if HS300_CODE in close_df.columns and CY_CODE in close_df.columns:
+        hs_s = close_df[HS300_CODE].astype(float)
+        cy_s = close_df[CY_CODE].astype(float)
+        hs_m60 = hs_s.rolling(BEAR_MA_SHORT).mean()
+        hs_m120 = hs_s.rolling(BEAR_MA_LONG).mean()
+        cy_m60 = cy_s.rolling(BEAR_MA_SHORT).mean()
+        cy_m120 = cy_s.rolling(BEAR_MA_LONG).mean()
+        bear_mask = (hs_s < hs_m60) & (hs_s < hs_m120) & (cy_s < cy_m60) & (cy_s < cy_m120)
+        for dt in sub_dates:
+            daily_active_lb[dt] = BEAR_LOOKBACK_DAYS if bool(bear_mask.loc[dt]) else LOOKBACK_DAYS
+    else:
+        for dt in sub_dates:
+            daily_active_lb[dt] = LOOKBACK_DAYS
+
     bench_s = close_df[HS300_CODE].loc[sub_dates].ffill().bfill() if HS300_CODE in close_df.columns else None
     nav_series_map = {}
     ver_results = {}
@@ -1399,11 +1498,16 @@ def run_historical_backtests(close_df, money_wan_df, feats, industry_codes, name
                         dr += w * (p1 / p0 - 1.0)
                 nav *= (1.0 + dr)
 
-            # 2. 当日按策略信号调仓（10% 漂移死区 + 双边万二费率，银华日利免佣；外卡激活时只加入不替换）
+            # 2. 当日按策略信号调仓（10% 漂移死区 + 双边万二费率，银华日利免佣；外卡激活时只加入不替换；深熊全员统一切20日）
             wc_code = monthly_wildcards[dt]
             day_codes = list(dict.fromkeys(CORE_CODES + [wc_code])) if wc_code else CORE_CODES
             new_w, meta_map = evaluate_day_signal(
-                feats, idx, ver, monthly_pools[dt] if ver["enable_board_proxy"] else None, active_codes=day_codes
+                feats,
+                idx,
+                ver,
+                monthly_pools[dt] if ver["enable_board_proxy"] else None,
+                active_codes=day_codes,
+                lookback_days=daily_active_lb[dt],
             )
             actual_w = dict(weights)
             cost = 0.0
@@ -1570,20 +1674,22 @@ def run_historical_backtests(close_df, money_wan_df, feats, industry_codes, name
 
 # ==================== 6. 实盘宽基雷达与动态子池明细构造 ====================
 
-def build_broad_board(feats, idx, rt_map, name_map, active_wildcard=None):
+def build_broad_board(feats, idx, rt_map, name_map, active_wildcard=None, lookback_days=LOOKBACK_DAYS):
     rows = []
+    lb = BEAR_LOOKBACK_DAYS if lookback_days == BEAR_LOOKBACK_DAYS else LOOKBACK_DAYS
+    ann_key, r2_key = ("ann20", "r2_20") if lb == BEAR_LOOKBACK_DAYS else ("ann25", "r2_25")
     eval_codes = list(dict.fromkeys(CORE_CODES + [active_wildcard])) if active_wildcard else CORE_CODES
     for code in eval_codes:
         f = feats.get(code)
-        if f is None or f["ann25"] is None or f["r2_25"] is None:
+        if f is None or f.get(ann_key) is None or f.get(r2_key) is None:
             continue
         p = float(f["arr"][idx])
         if not math.isfinite(p):
             valid_arr = f["arr"][: idx + 1]
             valid_arr = valid_arr[np.isfinite(valid_arr)]
             p = float(valid_arr[-1]) if len(valid_arr) else 0.0
-        ann25 = f["ann25"][idx]
-        r2 = f["r2_25"][idx]
+        ann25 = f[ann_key][idx]
+        r2 = f[r2_key][idx]
         ann15 = f["ann15"][idx]
         v20 = f["vol20"][idx]
         v10 = f["vol10"][idx]
@@ -1631,6 +1737,7 @@ def build_broad_board(feats, idx, rt_map, name_map, active_wildcard=None):
             "code": code,
             "name": name_map.get(code, code),
             "isWildcard": bool(active_wildcard and code == active_wildcard),
+            "lookbackDays": lb,
             "price": _safe_round(p, 3, default=0.0),
             "changePct": _safe_round(chg, 2),
             "ann25": _safe_round(ann25 * 100.0, 1) if not np.isnan(ann25) else None,
@@ -1928,6 +2035,10 @@ def main():
     active_wildcard_code = effective_wc.get("activeCode")
     live_active_codes = list(dict.fromkeys(CORE_CODES + [active_wildcard_code])) if active_wildcard_code else CORE_CODES
 
+    # 6.6 三态牛熊主周期判定（牛市/震荡全员统一 25 日；沪深300与创业板双破 MA60 & MA120 全面深熊时全员统一切 20 日）
+    regime_info = evaluate_regime_at(feats_live, live_idx_use)
+    live_active_lb = regime_info["activeLookback"]
+
     def _safe_price_and_chg(code):
         f_c = feats_live.get(code)
         p_val = None
@@ -1972,6 +2083,7 @@ def main():
                 ver,
                 live_pool_map if ver["enable_board_proxy"] else None,
                 active_codes=live_active_codes,
+                lookback_days=live_active_lb,
             )
             rec_holdings = []
             for c, w in sorted(rec_w.items(), key=lambda kv: (kv[0] in (BOND_CODE, CASH_CODE), -kv[1])):
@@ -2042,8 +2154,15 @@ def main():
             },
         })
 
-    # 7. 构造透明诊断视图（第0层牛市外卡 + 第一层宽基雷达 + 第二层今日动态行业子池）
-    broad_board = build_broad_board(feats_live, live_idx_use, rt_map, name_map, active_wildcard=active_wildcard_code)
+    # 7. 构造透明诊断视图（第0层牛市外卡 + 三态牛熊周期 + 第一层宽基雷达 + 第二层今日动态行业子池）
+    broad_board = build_broad_board(
+        feats_live,
+        live_idx_use,
+        rt_map,
+        name_map,
+        active_wildcard=active_wildcard_code,
+        lookback_days=live_active_lb,
+    )
     dynamic_pools = build_dynamic_pool_view(
         feats_live, live_idx_use, live_pool_map, live_corr_lookup, live_avg_m, rt_map, name_map,
         active_wildcard=active_wildcard_code,
@@ -2080,9 +2199,10 @@ def main():
                 "industryCount": len(industry_codes),
                 "backtestStart": (bt_data or {}).get("startDate", BACKTEST_START_DATE),
                 "backtestAsOf": prev_confirmed_date,
-                "backtestNote": "历史回测截至最新已收盘交易日（公网免费接口无多年 14:20 分钟线，按前复权日收盘价近似 14:20 执行，双边万二费率）；已集成第0层牛市非双创宽基外卡（极简克制版·月初评估·只加入不替换）；交易日盘中自动按此刻实时价试算，建议每日 14:20 刷新执行。",
+                "backtestNote": "历史回测截至最新已收盘交易日（公网免费接口无多年 14:20 分钟线，按前复权日收盘价近似 14:20 执行，双边万二费率）；已集成第0层牛市非双创宽基外卡（极简克制版·月初评估·只加入不替换）及三态牛熊周期切换（沪深300与创业板双破MA60&MA120全面深熊时第一层全员统一切20日，其余时段全员统一25日）；交易日盘中自动按此刻实时价试算，建议每日 14:20 刷新执行。",
                 "costMs": cost_ms,
             },
+            "regime": regime_info,
             "wildcard": wildcard_payload,
             "versions": versions_out,
             "equityCurve": (bt_data or {}).get("equityCurve") or [],

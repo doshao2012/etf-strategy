@@ -304,7 +304,9 @@ export default function AiRotationCard({
   onSelectKey: (key: AiRotationVersionKey) => void;
   lastUpdate?: string;
 }) {
-  const { meta, wildcard, versions, equityCurve, broadBoard, dynamicPools } = data;
+  const { meta, regime, wildcard, versions, equityCurve, broadBoard, dynamicPools } = data;
+  const activeLb = regime?.activeLookback ?? broadBoard[0]?.lookbackDays ?? 25;
+  const isDeepBear = Boolean(regime?.isDeepBear);
 
   const [range, setRange] = useState<RangeKey>('all');
   const [compareAll, setCompareAll] = useState(false);
@@ -635,6 +637,16 @@ export default function AiRotationCard({
             <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
               {version.params.enableBoardProxy ? '全市场行业40日选强' : '核心宽基直投'}
             </span>
+            <span
+              className={`px-1.5 py-0.5 rounded font-medium ${
+                isDeepBear
+                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                  : 'bg-slate-100 text-slate-700'
+              }`}
+              title={regime?.reason}
+            >
+              {isDeepBear ? `深熊·全员${activeLb}日` : `主周期${activeLb}日`}
+            </span>
             <span className="px-1.5 py-0.5 rounded bg-slate-100 font-mono text-slate-700">
               R²≥{version.params.r2Floor.toFixed(2)}
             </span>
@@ -780,11 +792,25 @@ export default function AiRotationCard({
           {/* 第一层：核心宽基（默认6只，外卡激活时7只） */}
           <div>
             <div className="flex items-center justify-between flex-wrap gap-1.5 mb-2">
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 <Radar className="w-4 h-4 text-indigo-600" />
                 <h3 className="font-semibold text-slate-800 text-sm">
                   {usesProxy ? '第一层 · ' : ''}{boardRows.length}只核心宽基打分
                 </h3>
+                {regime && (
+                  <span
+                    className={`px-1.5 py-0.5 text-[10px] rounded font-medium ${
+                      regime.state === 'bear'
+                        ? 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                        : regime.state === 'bull'
+                        ? 'bg-red-50 text-red-600 border border-red-200'
+                        : 'bg-slate-100 text-slate-600 border border-slate-200'
+                    }`}
+                    title={regime.reason}
+                  >
+                    {regime.label} · {regime.state === 'bear' ? `全员切${activeLb}日` : `${activeLb}日`}
+                  </span>
+                )}
               </div>
               <span className="text-[11px] text-slate-400">
                 R² ≥ {version.params.r2Floor.toFixed(2)} ·{' '}
@@ -842,7 +868,7 @@ export default function AiRotationCard({
                       </span>
                       <span className="flex items-center gap-2">
                         <span>
-                          25d{' '}
+                          {activeLb}d{' '}
                           <b className={`font-medium ${pctColor(r.ann25)}`}>
                             {signedPct(r.ann25, 0)}
                           </b>
@@ -870,7 +896,7 @@ export default function AiRotationCard({
                   <tr className="border-b border-slate-200 text-slate-500">
                     <th className="py-1.5 px-2 text-left font-medium">标的</th>
                     <th className="py-1.5 px-2 text-right font-medium">现价 / 今日</th>
-                    <th className="py-1.5 px-2 text-right font-medium">25日年化</th>
+                    <th className="py-1.5 px-2 text-right font-medium">{activeLb}日年化</th>
                     <th className="py-1.5 px-2 text-right font-medium">15日年化</th>
                     <th className="py-1.5 px-2 text-right font-medium">R²</th>
                     <th className="py-1.5 px-2 text-right font-medium">有效波动</th>
@@ -951,12 +977,23 @@ export default function AiRotationCard({
             {/* 第一层打分口径简明说明 */}
             <div className="mt-2.5 rounded-md bg-slate-50/90 border border-slate-100 px-2.5 py-2 text-[11px] text-slate-500 leading-relaxed space-y-0.5">
               <p>
-                <b className="text-slate-600 font-medium">25d / 15d</b>：近 25 / 15 交易日对数价线性加权（近期权重 1→2）回归年化斜率，要求{' '}
-                <span className="font-mono text-slate-600">25d &gt; 0</span> 且{' '}
+                <b className="text-slate-600 font-medium">{activeLb}d / 15d</b>：近 {activeLb} / 15 交易日对数价线性加权（近期权重 1→2）回归年化斜率，要求{' '}
+                <span className="font-mono text-slate-600">{activeLb}d &gt; 0</span> 且{' '}
                 <span className="font-mono text-slate-600">15d ≥ 0</span>（国债除外）防阴跌。
               </p>
               <p>
-                <b className="text-slate-600 font-medium">R² 与风控</b>：25 日趋势拟合平滑度（本版要求{' '}
+                <b className="text-slate-600 font-medium">三态牛熊周期</b>：明确牛市与震荡/结构市第一层全员统一用{' '}
+                <span className="font-mono text-slate-600">25d</span>；仅当沪深300与创业板同时跌破{' '}
+                <span className="font-mono text-slate-600">MA60 &amp; MA120</span>{' '}
+                进入全面深熊时，全员统一切换{' '}
+                <span className="font-mono text-slate-600">20d</span>
+                {regime && regime.hs300Price !== null && regime.cyPrice !== null
+                  ? `（当前 300 ${regime.hs300BelowBoth ? '破' : '稳'}双均线 · 创业板 ${regime.cyBelowBoth ? '破' : '稳'}双均线）`
+                  : ''}
+                。
+              </p>
+              <p>
+                <b className="text-slate-600 font-medium">R² 与风控</b>：{activeLb} 日趋势拟合平滑度（本版要求{' '}
                 <span className="font-mono text-slate-600">
                   R² ≥ {version.params.r2Floor.toFixed(2)}
                 </span>
@@ -966,8 +1003,8 @@ export default function AiRotationCard({
                 <b className="text-slate-600 font-medium">本版得分</b>：
                 <span className="font-mono text-slate-600">
                   {version.params.volTarget
-                    ? '√目标仓位 × 25d年化 / √有效波动'
-                    : '25d年化 / √有效波动'}
+                    ? `√目标仓位 × ${activeLb}d年化 / √有效波动`
+                    : `${activeLb}d年化 / √有效波动`}
                 </span>
                 {version.params.volTarget
                   ? `（目标仓位 = min(100%, ${(version.params.volTarget * 100).toFixed(0)}% ÷ 有效波动)；波动超 ${(version.params.volTarget * 100).toFixed(0)}% 需缩仓，得分同步乘以 √目标仓位 反映缩仓后的实际组合贡献，分高者胜出）。`
