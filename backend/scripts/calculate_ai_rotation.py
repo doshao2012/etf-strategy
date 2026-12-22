@@ -48,7 +48,7 @@ KLINE_TAIL_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_tail_cache.json")
 BACKTEST_CACHE_FILE = os.path.join(DATA_DIR, "ai_rotation_backtest_cache.json")
 TAIL_KEEP_DAYS = 160
 KLINE_START_YEAR = 2016
-BT_SCHEMA = 10
+BT_SCHEMA = 11
 
 
 def bj_now():
@@ -1688,7 +1688,7 @@ def run_historical_backtests(close_df, money_wan_df, feats, industry_codes, name
             "currentHoldings": cur_holdings,
             "ranges": ranges,
             "yearly": yearly,
-            "recentTrades": list(reversed(recent_trades[-20:])),
+            "recentTrades": list(reversed(recent_trades[-100:])),
         }
 
     # 统一构造精简共享净值曲线（每 4 个交易日采样 + 保留首尾与 2020-01-02 切分锚点，约 610 点）

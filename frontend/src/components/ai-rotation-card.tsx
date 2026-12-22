@@ -1627,7 +1627,11 @@ export default function AiRotationCard({
             {detailTab === 'trades' && (
               <>
                 {/* 移动端无横向滚动紧凑列表 */}
-                <div className="sm:hidden divide-y divide-slate-100">
+                <div
+                  className={`sm:hidden divide-y divide-slate-100 ${
+                    showAllTrades ? 'max-h-[520px] overflow-y-auto pr-1' : ''
+                  }`}
+                >
                   {visibleTrades.map((t, i) => (
                     <div key={`m-${t.date}-${i}`} className="py-2 text-xs space-y-0.5">
                       <div className="flex items-center justify-between gap-2">
@@ -1676,9 +1680,13 @@ export default function AiRotationCard({
                   ))}
                 </div>
                 {/* 桌面端表格 */}
-                <div className="hidden sm:block overflow-x-auto">
+                <div
+                  className={`hidden sm:block overflow-x-auto ${
+                    showAllTrades ? 'max-h-[520px] overflow-y-auto' : ''
+                  }`}
+                >
                   <table className="w-full text-xs border-collapse">
-                    <thead>
+                    <thead className={showAllTrades ? 'sticky top-0 bg-white z-10' : ''}>
                       <tr className="border-b border-slate-200 text-slate-400 text-left">
                         <th className="py-1.5 px-2 font-medium w-24">日期</th>
                         <th className="py-1.5 px-2 font-medium">卖出 / 减仓</th>
@@ -1736,9 +1744,20 @@ export default function AiRotationCard({
                     </tbody>
                   </table>
                 </div>
-                <p className="mt-1.5 text-[11px] text-slate-400">
-                  本段收益指该次调仓后的组合持有至下次调仓（最新一笔截至最新收盘日）的区间收益率。
-                </p>
+                <div className="mt-1.5 flex items-center justify-between gap-2 flex-wrap">
+                  <p className="text-[11px] text-slate-400">
+                    本段收益指该次调仓后的组合持有至下次调仓（最新一笔截至最新收盘日）的区间收益率（最多保留近 100 笔）。
+                  </p>
+                  {showAllTrades && trades.length > 6 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllTrades(false)}
+                      className="text-xs text-indigo-600 hover:text-indigo-700 inline-flex items-center gap-0.5 shrink-0"
+                    >
+                      收起 <ChevronUp className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               </>
             )}
 
